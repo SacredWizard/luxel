@@ -7,13 +7,29 @@
 //! Options (env vars natively, URL query on the web, e.g. `?bars=10000000&bench=1`):
 //! * `bars`: dataset size (default 1,000,000)
 //! * `bench`: run a scripted zoom sweep and print frame-time stats
+//! * `book`: start with the order-book heatmap on
 //! * `view=all`: start fully zoomed out
+//! * `kind=candles|bars|line|area|baseline`, `theme=light|dark`: starting view
+//! * `last=N`: show the last N bars; `toolbar=0`: hide the controls (screenshots)
 //! * `shot=path.ppm` (native only): save a screenshot after a few frames and exit
 
 use eframe::egui;
-use luxel_core::{Heatmap, Rgba};
-use luxel_egui::{Chart, ChartState, ChartStyle};
-use luxel_finance::{LineSeries, OhlcSeries, ema, random_walk, sma, synthetic_book};
+use luxel_core::{Heatmap, Rgba, Shape};
+use luxel_egui::{Chart, ChartState, ChartStyle, Series};
+use luxel_finance::{
+    AreaStyle, BarStyle, BaselineStyle, LineSeries, LineStyle, Marker, MarkerPosition, Markers,
+    OhlcSeries, PriceLine, ema, random_walk, sma, synthetic_book,
+};
+
+/// How the main series is drawn (the lightweight-charts series types).
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Candles,
+    Bars,
+    Line,
+    Area,
+    Baseline,
+}
 
 /// Bars of synthetic order-book history (one heatmap column per bar).
 const BOOK_BARS: usize = 20_000;
@@ -23,9 +39,14 @@ struct App {
     series: OhlcSeries,
     sma50: LineSeries,
     ema200: LineSeries,
+    closes: LineSeries,
+    trades: Markers,
     book: Heatmap,
     chart: ChartState,
+    kind: Kind,
+    light: bool,
     show_ma: bool,
+    show_trades: bool,
     show_volume: bool,
     show_book: bool,
     frames: u64,
@@ -90,17 +111,33 @@ impl App {
             series: OhlcSeries::default(),
             sma50: LineSeries::default(),
             ema200: LineSeries::default(),
+            closes: LineSeries::default(),
+            trades: Markers::default(),
             book: Heatmap::new(1, 0, 0.0, 1.0),
             chart: ChartState::default(),
+            kind: Kind::Candles,
+            light: false,
             show_ma: true,
+            show_trades: true,
             show_volume: true,
-            show_book: true,
+            show_book: option("book").is_some() || option("bench").is_some(),
             frames: 0,
             ui_ms: 0.0,
             bench: option("bench").map(|_| Bench::new()),
             load_ms: 0.0,
         };
         app.load(n);
+        app.kind = match option("kind").as_deref() {
+            Some("bars") => Kind::Bars,
+            Some("line") => Kind::Line,
+            Some("area") => Kind::Area,
+            Some("baseline") => Kind::Baseline,
+            _ => Kind::Candles,
+        };
+        app.light = option("theme").as_deref() == Some("light");
+        if let Some(last) = option("last").and_then(|v| v.parse::<usize>().ok()) {
+            app.chart.show_last(n, last);
+        }
         if option("view").as_deref() == Some("all") {
             app.chart.show_all(n);
         }
@@ -109,12 +146,45 @@ impl App {
 
     fn load(&mut self, n: usize) {
         let bars = random_walk(n, 42);
-        self.sma50 = LineSeries::new(&sma(&bars, 50));
-        self.ema200 = LineSeries::new(&ema(&bars, 200));
+        let fast = sma(&bars, 50);
+        let slow = ema(&bars, 200);
+        // demo trades: markers where SMA50 crosses EMA200
+        let mut trades = Vec::new();
+        for i in 1..bars.len() {
+            let (a0, b0, a1, b1) = (fast[i - 1], slow[i - 1], fast[i], slow[i]);
+            if !(a0.is_finite() && a1.is_finite()) {
+                continue;
+            }
+            if a0 <= b0 && a1 > b1 {
+                trades.push(
+                    Marker::new(
+                        i,
+                        MarkerPosition::BelowBar,
+                        Shape::ArrowUp,
+                        Rgba::rgb(38, 166, 154),
+                    )
+                    .text("Buy"),
+                );
+            } else if a0 >= b0 && a1 < b1 {
+                trades.push(
+                    Marker::new(
+                        i,
+                        MarkerPosition::AboveBar,
+                        Shape::ArrowDown,
+                        Rgba::rgb(239, 83, 80),
+                    )
+                    .text("Sell"),
+                );
+            }
+        }
+        self.trades = Markers::new(trades);
+        self.sma50 = LineSeries::new(&fast);
+        self.ema200 = LineSeries::new(&slow);
         self.book = synthetic_book(&bars, n.saturating_sub(BOOK_BARS), BOOK_ROWS, 7);
         let t = now_ms();
         self.series = OhlcSeries::new(bars);
         self.load_ms = now_ms() - t; // OHLC pyramid build (comparable to setData)
+        self.closes = self.series.closes();
         self.chart.show_last(n, 300);
         self.chart.data_changed();
     }
@@ -192,52 +262,107 @@ impl eframe::App for App {
         let ctx = root.ctx().clone();
         let t0 = now_ms();
         self.drive_bench(&ctx);
-        egui::Panel::top("bar").show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("luxel");
-                for (label, n) in [("100K", 100_000), ("1M", 1_000_000), ("10M", 10_000_000)] {
-                    if ui
-                        .selectable_label(self.series.len() == n, format!("{label} bars"))
-                        .clicked()
-                    {
-                        self.load(n);
+        let toolbar = option("toolbar").as_deref() != Some("0");
+        if toolbar {
+            egui::Panel::top("bar").show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("luxel");
+                    for (label, n) in [("100K", 100_000), ("1M", 1_000_000), ("10M", 10_000_000)] {
+                        if ui
+                            .selectable_label(self.series.len() == n, format!("{label} bars"))
+                            .clicked()
+                        {
+                            self.load(n);
+                        }
                     }
-                }
-                ui.separator();
-                ui.checkbox(&mut self.show_ma, "SMA50 / EMA200");
-                ui.checkbox(&mut self.show_volume, "Volume");
-                ui.checkbox(&mut self.show_book, "Order book (last 20K bars)");
-                ui.separator();
-                let s = self.chart.stats;
-                ui.label(format!(
-                    "LOD {} | {} instances | rebuild {:.2} ms | ui {:.2} ms | {:.0} fps",
-                    s.lod_level,
-                    s.instances,
-                    s.build_ms,
-                    self.ui_ms,
-                    1.0 / ctx.input(|i| i.stable_dt).max(1e-6)
-                ));
+                    ui.separator();
+                    for (k, label) in [
+                        (Kind::Candles, "Candles"),
+                        (Kind::Bars, "Bars"),
+                        (Kind::Line, "Line"),
+                        (Kind::Area, "Area"),
+                        (Kind::Baseline, "Baseline"),
+                    ] {
+                        ui.selectable_value(&mut self.kind, k, label);
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.show_ma, "SMA50 / EMA200");
+                    ui.checkbox(&mut self.show_trades, "Trades");
+                    ui.checkbox(&mut self.show_volume, "Volume");
+                    ui.checkbox(&mut self.show_book, "Order book (last 20K bars)");
+                    ui.checkbox(&mut self.light, "Light");
+                    ui.separator();
+                    let s = self.chart.stats;
+                    ui.label(format!(
+                        "LOD {} | {} instances | rebuild {:.2} ms | ui {:.2} ms | {:.0} fps",
+                        s.lod_level,
+                        s.instances,
+                        s.build_ms,
+                        self.ui_ms,
+                        1.0 / ctx.input(|i| i.stable_dt).max(1e-6)
+                    ));
+                });
             });
-        });
+        }
+        let bg = if self.light {
+            egui::Color32::from_rgb(252, 252, 251)
+        } else {
+            egui::Color32::from_rgb(18, 20, 26)
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(18, 20, 26)))
+            .frame(egui::Frame::new().fill(bg))
             .show(root, |ui| {
-                let mut style = ChartStyle::default();
+                let mut style = if self.light {
+                    ChartStyle::light()
+                } else {
+                    ChartStyle::dark()
+                };
                 if let Some(t) = option("smooth").and_then(|v| v.parse().ok()) {
                     style.y_smooth_secs = t; // e.g. smooth=0 to compare with snapping
                 }
+                let blue = Rgba::rgb(41, 98, 255);
+                let main = match self.kind {
+                    Kind::Candles => Some(Series::Candles(&self.series, Default::default())),
+                    Kind::Bars => Some(Series::Bars(&self.series, BarStyle::default())),
+                    Kind::Line => Some(Series::Line(&self.closes, LineStyle::new(blue))),
+                    Kind::Area => Some(Series::Area(&self.closes, AreaStyle::new(blue))),
+                    Kind::Baseline => {
+                        let base = self
+                            .series
+                            .bars()
+                            .get(self.series.len().saturating_sub(300))
+                            .map_or(100.0, |b| b.close);
+                        Some(Series::Baseline(&self.closes, BaselineStyle::new(base)))
+                    }
+                };
                 let mut chart = Chart::new("main", &self.series)
+                    .main(main)
                     .volume(self.show_volume)
                     .style(style);
                 if self.show_book {
                     chart = chart.heatmap(&self.book);
                 }
                 if self.show_ma {
-                    chart = chart.line(&self.sma50, Rgba::rgb(255, 193, 7), 1.5).line(
-                        &self.ema200,
-                        Rgba::rgb(171, 71, 188),
-                        1.5,
-                    );
+                    chart = chart
+                        .line(
+                            &self.sma50,
+                            LineStyle::new(Rgba::rgb(255, 193, 7)).width(1.5),
+                        )
+                        .line(
+                            &self.ema200,
+                            LineStyle::new(Rgba::rgb(171, 71, 188)).width(1.5),
+                        );
+                }
+                if self.show_trades {
+                    chart = chart.markers(&self.trades);
+                }
+                if let Some(b) = self
+                    .series
+                    .bars()
+                    .get(self.series.len().saturating_sub(120))
+                {
+                    chart = chart
+                        .price_line(PriceLine::new(b.close, Rgba::rgb(255, 152, 0)).title("entry"));
                 }
                 chart.show(ui, &mut self.chart);
             });

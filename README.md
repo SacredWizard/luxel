@@ -141,15 +141,49 @@ screen).
 
 </details>
 
+## Financial charts
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/chart-dark.png">
+  <img alt="luxel-egui chart: a day of 1-minute candles with SMA50 and EMA200 lines, buy and sell markers at their crossovers, a dashed entry price line, last-value labels on the price axis and a volume pane." src="docs/img/chart-light.png" width="760">
+</picture>
+
+`luxel-finance` + `luxel-egui` cover the core API of TradingView's
+[lightweight-charts](https://github.com/tradingview/lightweight-charts), in
+idiomatic Rust, at millions of bars:
+
+| lightweight-charts | luxel | status |
+|---|---|---|
+| Candlestick, Bar, Line, Area, Baseline, Histogram series | `Series::{Candles, Bars, Line, Area, Baseline, Histogram}` with matching style options | ✅ |
+| Line styles (solid/dotted/dashed), step lines, point markers | `LineStyle { dash, line_type, point_markers }` | ✅ |
+| Series markers (arrows, circle, square; above/below/in bar, at price) | `Markers`, `Marker`, `MarkerPosition` (+ diamond; stacking) | ✅ |
+| Price lines with title and axis label | `PriceLine` | ✅ |
+| Last-value line and label | `Chart::last_value` | ✅ |
+| `update()` for real-time data | `push` / `update_last` (caches invalidate automatically) | ✅ |
+| `fitContent`, `scrollToRealTime`, visible logical range | `ChartState::{fit_content, scroll_to_real_time, set_visible_logical_range}` | ✅ |
+| Coordinate conversions | `ChartState::{logical_to_x, x_to_logical, price_to_y, y_to_price}` | ✅ |
+| Click / crosshair-move / visible-range-change events | `ChartResponse::{clicked, hovered, visible_range_changed}` | ✅ |
+| Custom price and time formatters | `Chart::{price_formatter, time_formatter}` | ✅ |
+| Light / dark themes | `ChartStyle::{light, dark}` | ✅ |
+| Log, percentage and indexed-to-100 price scales | `PriceMap::Log` exists in lowering; widget support next | 🔜 |
+| Multiple panes, left/right/overlay price scales | volume pane only so far | 🔜 |
+| Time zones, watermark, screenshot API, plugins | | 🔜 |
+| Millions of bars, order-book heatmap, native desktop | ✅ (beyond lightweight-charts) | ✅ |
+
+TradingView Lightweight Charts™ is a trademark of TradingView, Inc.
+(Copyright © TradingView, Inc., Apache-2.0). luxel is an independent
+project: it contains no lightweight-charts code, takes only API ideas from
+it, and loads it from a CDN solely for the benchmark page.
+
 ## Crates
 
 | crate | what | deps |
 |---|---|---|
 | [`luxel-core`](crates/luxel-core) | `Pyramid<T: Aggregate>` (generic LOD tree), `Heatmap` (column LOD by max), d3-style scales (linear, log, time, band), nice ticks, `Camera2D`, GPU primitive types | `bytemuck` |
 | [`luxel-gpu`](crates/luxel-gpu) | wgpu renderer: `Renderer` (pipelines) + `Layer` (instance buffers + view) | `wgpu` |
-| [`luxel-finance`](crates/luxel-finance) | OHLCV `Bar`, `OhlcSeries`, candle lowering, `LineSeries` (min/max LOD lines), SMA/EMA, streaming `push`/`update_last` | core |
-| [`luxel-egui`](crates/luxel-egui) | Ready-made egui chart widget: candles, indicator lines, order-book heatmap, volume pane, eased price axis, axes, crosshair | `egui`, `egui-wgpu` |
-| [`luxel-demo`](examples/luxel-demo) | egui app (native + browser): 100K / 1M / 10M bars, heatmap, volume, scripted benchmark mode | eframe |
+| [`luxel-finance`](crates/luxel-finance) | Series types (candlestick, OHLC bar, line, area, baseline, histogram) with styles, markers, price lines, volume, SMA/EMA, streaming `push`/`update_last` with revision tracking | core |
+| [`luxel-egui`](crates/luxel-egui) | Ready-made egui chart widget: any mix of series, markers, price lines, last-value line, order-book heatmap, volume pane, smooth price axis, crosshair, hover/click events, time-scale helpers, light/dark styles | `egui`, `egui-wgpu` |
+| [`luxel-demo`](examples/luxel-demo) | egui app (native + browser): every series type, trades as markers, 100K / 1M / 10M bars, heatmap, scripted benchmark mode | eframe |
 
 `luxel-core` has no GPU or GUI dependency. `luxel-gpu` depends only on
 `wgpu`, so it plugs into **egui, iced, bevy, winit or headless** rendering.
@@ -194,11 +228,18 @@ use luxel_egui::{Chart, ChartState};
 luxel_egui::install(cc.wgpu_render_state.as_ref().unwrap());
 
 // every frame:
-Chart::new("btc", &series)                        // OhlcSeries
-    .line(&sma50, Rgba::rgb(255, 193, 7), 1.5)    // LineSeries
-    .heatmap(&order_book)                         // Heatmap
+let resp = Chart::new("btc", &series)                     // candlesticks (or .bars(..))
+    .line(&sma50, LineStyle::new(Rgba::rgb(255, 193, 7)))   // any series, in draw order
+    .markers(&trades)                                       // buy/sell arrows
+    .price_line(PriceLine::new(entry, Rgba::rgb(255, 152, 0)).title("entry"))
+    .heatmap(&order_book)                                   // optional liquidity layer
     .volume(true)
-    .show(ui, &mut self.chart_state);             // ChartState
+    .style(ChartStyle::light())
+    .show(ui, &mut self.chart_state);
+
+if let Some(hit) = resp.clicked {
+    println!("clicked bar {} at {:?}", hit.index, hit.price);
+}
 ```
 
 The price and volume axes follow the visible range with a critically damped
@@ -210,7 +251,7 @@ scale doesn't jump when the zoom crosses an LOD level.
 
 ```rust
 use luxel_core::{lod_level_for, Camera2D};
-use luxel_finance::{candles, CandleStyle, OhlcSeries};
+use luxel_finance::{candles, CandleStyle, Lod, OhlcSeries};
 use luxel_gpu::{Layer, Renderer};
 
 let series = OhlcSeries::new(bars);                 // builds the LOD pyramid
@@ -218,10 +259,11 @@ let renderer = Renderer::new(&device, format, 1);   // once per device
 let mut layer = Layer::new(&device, &renderer);     // one per plot pane
 
 // when the visible window or zoom level changes:
-let level = lod_level_for(cam.x_per_px(), 0.25, series.pyramid.max_level());
+let level = lod_level_for(cam.x_per_px(), 0.25, series.pyramid().max_level());
 let origin = (first_visible as f64, base_price);    // keeps f32 precise
+let lod = Lod::new(level, (first_visible, last_visible), origin);
 let mut rects = Vec::new();
-candles(&series, level, (first_visible, last_visible), origin, &CandleStyle::default(), &mut rects);
+candles(&series, &CandleStyle::default(), &lod, &mut rects);
 layer.set_rects(&device, &queue, &rects);
 
 // every frame (32 bytes):
@@ -234,9 +276,10 @@ renderer.draw(&mut render_pass, &layer);
 * **Precision:** data is uploaded as `f32(value - origin)` and the camera
   is kept in `f64`, so Unix-millisecond timestamps, prices and lat/lon
   survive the trip to the GPU.
-* **No lost extremes:** pyramid aggregates keep the true high/low (min/max)
-  for candles and for lines (`LineSeries`, M4-style), so a spike is visible
-  at every zoom level, unlike averaging or stride sampling.
+* **No lost extremes:** pyramid aggregates keep the true high/low of every
+  candle, the max of every heatmap cell and the largest histogram bar, so a
+  spike is visible at every zoom level. Lines choose: `LineLod::Last` (a
+  clean line, the default) or `LineLod::Envelope` (min/max, every spike).
 * **Crisp at any zoom:** rects are snapped to the pixel grid in the vertex
   shader and have a minimum on-screen size, so 1 px wicks and dojis never
   vanish or shimmer while panning.
@@ -284,7 +327,10 @@ order-book heatmaps); everything it needs lives in the general engine.
 - [ ] JS/TypeScript bindings via wasm-bindgen (`npm i luxel`) so web apps can use it
 
 **Finance (luxel-finance)**
+- [x] Series types: candlestick, OHLC bar, line, area, baseline, histogram
+- [x] Series markers, price lines, last-value line
 - [x] Volume pane
+- [ ] Log / percentage / indexed price scales in the widget
 - [ ] Multiple synced panes, price-axis drag to scale
 - [ ] More indicators (RSI, MACD, Bollinger, VWAP), incremental on `push`
 - [ ] Drawing tools (trendline, fib, rectangle) anchored in data space

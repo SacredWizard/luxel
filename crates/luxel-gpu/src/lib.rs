@@ -10,7 +10,7 @@
 //!   WebGPU **and** the WebGL2 fallback.
 
 use bytemuck::{Pod, Zeroable};
-use luxel_core::{GpuTransform, Point, Rect, Segment};
+use luxel_core::{Band, GpuTransform, Point, Rect, Segment};
 use wgpu::util::DeviceExt;
 
 pub use wgpu;
@@ -30,14 +30,18 @@ pub struct Renderer {
     rect: wgpu::RenderPipeline,
     segment: wgpu::RenderPipeline,
     point: wgpu::RenderPipeline,
+    band: wgpu::RenderPipeline,
 }
 
-const RECT_ATTRS: [wgpu::VertexAttribute; 4] =
-    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32];
-const SEG_ATTRS: [wgpu::VertexAttribute; 4] =
-    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Float32];
-const POINT_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32, 2 => Float32];
+const RECT_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32, 4 => Float32
+];
+const SEG_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Float32, 4 => Float32x2
+];
+const POINT_ATTRS: [wgpu::VertexAttribute; 5] =
+    wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32, 2 => Float32, 3 => Uint32, 4 => Float32];
+const BAND_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Uint32, 4 => Uint32];
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Self {
@@ -106,16 +110,19 @@ impl Renderer {
         };
         Self {
             rect: make("vs_rect", "fs_solid", size_of::<Rect>(), &RECT_ATTRS),
-            segment: make("vs_segment", "fs_solid", size_of::<Segment>(), &SEG_ATTRS),
+            segment: make("vs_segment", "fs_segment", size_of::<Segment>(), &SEG_ATTRS),
             point: make("vs_point", "fs_point", size_of::<Point>(), &POINT_ATTRS),
+            band: make("vs_band", "fs_solid", size_of::<Band>(), &BAND_ATTRS),
             layout,
         }
     }
 
-    /// Record draw calls for a layer (3 draw calls max).
+    /// Record draw calls for a layer (4 draw calls max), back to front:
+    /// fills (bands), rects, segments, points.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, layer: &Layer) {
         pass.set_bind_group(0, &layer.bind_group, &[]);
         for (pipe, buf) in [
+            (&self.band, &layer.bands),
             (&self.rect, &layer.rects),
             (&self.segment, &layer.segments),
             (&self.point, &layer.points),
@@ -177,6 +184,7 @@ pub struct Layer {
     rects: InstanceBuf,
     segments: InstanceBuf,
     points: InstanceBuf,
+    bands: InstanceBuf,
 }
 
 impl Layer {
@@ -200,6 +208,7 @@ impl Layer {
             rects: InstanceBuf::new(device),
             segments: InstanceBuf::new(device),
             points: InstanceBuf::new(device),
+            bands: InstanceBuf::new(device),
         }
     }
 
@@ -225,8 +234,40 @@ impl Layer {
         self.points.upload(d, q, data);
     }
 
-    /// Instance counts (rects, segments, points).
-    pub fn counts(&self) -> (u32, u32, u32) {
-        (self.rects.len, self.segments.len, self.points.len)
+    pub fn set_bands(&mut self, d: &wgpu::Device, q: &wgpu::Queue, data: &[Band]) {
+        self.bands.upload(d, q, data);
+    }
+
+    /// Instance counts (bands, rects, segments, points).
+    pub fn counts(&self) -> (u32, u32, u32, u32) {
+        (
+            self.bands.len,
+            self.rects.len,
+            self.segments.len,
+            self.points.len,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The vertex attributes must cover each instance struct exactly (up to
+    /// explicit padding), or the shader reads garbage.
+    fn covered(attrs: &[wgpu::VertexAttribute]) -> u64 {
+        attrs
+            .iter()
+            .map(|a| a.offset + a.format.size())
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn vertex_layouts_match_instance_structs() {
+        assert_eq!(covered(&RECT_ATTRS), size_of::<Rect>() as u64);
+        assert_eq!(covered(&SEG_ATTRS), size_of::<Segment>() as u64);
+        assert_eq!(covered(&POINT_ATTRS), size_of::<Point>() as u64);
+        assert_eq!(covered(&BAND_ATTRS), size_of::<Band>() as u64 - 4); // trailing _pad
     }
 }

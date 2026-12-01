@@ -1,10 +1,30 @@
 //! # luxel-finance
 //!
-//! Financial charting on top of `luxel-core`: OHLCV bars with an LOD
-//! pyramid that keeps true extremes, candle/volume lowering to GPU primitives,
-//! and streaming-friendly indicators.
+//! Financial charting on top of `luxel-core`, with the series types of
+//! TradingView's lightweight-charts (candlestick, OHLC bar, line, area,
+//! baseline, histogram), series markers and price lines. Every series keeps
+//! an LOD pyramid, so millions of bars lower to about one primitive per
+//! pixel, and a revision counter, so renderers can cache instances and
+//! still pick up `push`/`update_last` automatically.
+//!
+//! Series are addressed by **bar index** (x = index), so session gaps never
+//! show as empty space; all series drawn together share that index space.
 
-use luxel_core::{Aggregate, Heatmap, MinMax, Pyramid, Rect, Rgba, Segment, prims::polyline};
+mod lower;
+mod markers;
+mod style;
+
+pub use lower::{
+    Lod, PriceMap, area, avg_volume, baseline, candles, histogram, hline, line, marker_radius,
+    ohlc_bars, volume,
+};
+pub use markers::{Marker, MarkerLabel, MarkerPosition, Markers, PriceLine, markers, price_lines};
+pub use style::{
+    AreaStyle, BarStyle, BaselineStyle, CandleStyle, HistogramStyle, LineDash, LineLod, LineStyle,
+    LineType,
+};
+
+use luxel_core::{Aggregate, Heatmap, MinMax, Pyramid, Rgba};
 
 /// One OHLCV bar. `time` is a Unix timestamp in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -45,17 +65,18 @@ impl Aggregate for Bar {
     }
 }
 
-/// Bars addressed by index (x = bar index), so session gaps never show as
-/// empty space. Use [`OhlcSeries::time_at`] to label the axis.
+/// OHLCV bars with an LOD pyramid. Bars must be in time order.
 #[derive(Clone, Debug, Default)]
 pub struct OhlcSeries {
-    pub pyramid: Pyramid<Bar>,
+    pyramid: Pyramid<Bar>,
+    revision: u64,
 }
 
 impl OhlcSeries {
     pub fn new(bars: Vec<Bar>) -> Self {
         Self {
             pyramid: Pyramid::build(bars),
+            revision: 0,
         }
     }
     pub fn len(&self) -> usize {
@@ -67,112 +88,141 @@ impl OhlcSeries {
     pub fn bars(&self) -> &[Bar] {
         self.pyramid.base()
     }
-    pub fn push(&mut self, b: Bar) {
-        self.pyramid.push(b)
+    pub fn pyramid(&self) -> &Pyramid<Bar> {
+        &self.pyramid
     }
+    /// Append a bar (real-time). `O(log n)`.
+    pub fn push(&mut self, b: Bar) {
+        self.pyramid.push(b);
+        self.revision += 1;
+    }
+    /// Replace the last (still forming) bar. `O(log n)`.
     pub fn update_last(&mut self, b: Bar) {
-        self.pyramid.update_last(b)
+        self.pyramid.update_last(b);
+        self.revision += 1;
+    }
+    /// Changes on every mutation; renderers use it to invalidate caches.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     pub fn time_at(&self, idx: usize) -> Option<i64> {
         self.bars().get(idx).map(|b| b.time)
+    }
+    /// Index of the bar at `time_ms` (`Ok`), or where it would be (`Err`).
+    pub fn index_of_time(&self, time_ms: i64) -> Result<usize, usize> {
+        self.bars().binary_search_by_key(&time_ms, |b| b.time)
     }
     /// (lowest low, highest high) over bar indices `[s, e)` in `O(log n)`.
     pub fn price_range(&self, s: usize, e: usize) -> Option<(f64, f64)> {
         self.pyramid.query(s, e).map(|b| (b.low, b.high))
     }
+    /// Closing prices, e.g. to draw the series as a line or area.
+    pub fn closes(&self) -> LineSeries {
+        LineSeries::new(&self.bars().iter().map(|b| b.close).collect::<Vec<_>>())
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct CandleStyle {
-    pub up: Rgba,
-    pub down: Rgba,
-    /// Body width as a fraction of the bar slot (0..1).
-    pub body: f32,
+/// One value per bar (indicators, line/area/baseline series) with a min/max
+/// pyramid. `NaN` marks a gap.
+#[derive(Clone, Debug, Default)]
+pub struct LineSeries {
+    pyramid: Pyramid<MinMax>,
+    revision: u64,
 }
 
-impl Default for CandleStyle {
-    fn default() -> Self {
+impl LineSeries {
+    pub fn new(values: &[f64]) -> Self {
         Self {
-            up: Rgba::rgb(38, 166, 154),
-            down: Rgba::rgb(239, 83, 80),
-            body: 0.7,
+            pyramid: Pyramid::build(values.iter().map(|v| MinMax::point(*v)).collect()),
+            revision: 0,
         }
     }
-}
-
-/// Lower the visible candles of LOD level `k` into rect instances.
-/// Coordinates: x = bar index - `origin.0`, y = price - `origin.1`.
-/// Returns the number of candles emitted.
-pub fn candles(
-    series: &OhlcSeries,
-    level: usize,
-    range: (usize, usize),
-    origin: (f64, f64),
-    style: &CandleStyle,
-    out: &mut Vec<Rect>,
-) -> usize {
-    let (first, items) = series.pyramid.visible(level, range.0, range.1);
-    let slot = (1usize << level.min(series.pyramid.max_level())) as f64;
-    out.reserve(items.len() * 2);
-    for (i, b) in items.iter().enumerate() {
-        let x0 = first as f64 + i as f64 * slot - origin.0;
-        let cx = (x0 + slot * 0.5) as f32;
-        let half = (slot * style.body as f64 * 0.5) as f32;
-        let color = if b.close >= b.open {
-            style.up
-        } else {
-            style.down
-        };
-        let (o, c) = ((b.open - origin.1) as f32, (b.close - origin.1) as f32);
-        let (lo, hi) = ((b.low - origin.1) as f32, (b.high - origin.1) as f32);
-        out.push(Rect::new([cx, lo], [cx, hi], color).with_min_px(1.0, 1.0));
-        out.push(
-            Rect::new([cx - half, o.min(c)], [cx + half, o.max(c)], color).with_min_px(1.0, 1.0),
-        );
+    pub fn len(&self) -> usize {
+        self.pyramid.len()
     }
-    items.len()
-}
-
-/// Average volume per base bar of an LOD item: `volume / bars covered`.
-/// Plotting this (instead of the summed volume) keeps bar heights stable when
-/// the zoom crosses an LOD level, so the volume pane never "bounces".
-pub fn avg_volume(series: &OhlcSeries, level: usize, first: usize, i: usize, b: &Bar) -> f64 {
-    let slot = 1usize << level.min(series.pyramid.max_level());
-    let start = first + i * slot;
-    let count = slot.min(series.len().saturating_sub(start)).max(1);
-    b.volume / count as f64
-}
-
-/// Lower visible volume bars of LOD level `k` into rects coloured by candle
-/// direction. Heights are [`avg_volume`] (per base bar), so they don't change
-/// with the LOD level. Returns the largest visible height, for fitting the pane.
-pub fn volume(
-    series: &OhlcSeries,
-    level: usize,
-    range: (usize, usize),
-    origin_x: f64,
-    style: &CandleStyle,
-    alpha: u8,
-    out: &mut Vec<Rect>,
-) -> f64 {
-    let (first, items) = series.pyramid.visible(level, range.0, range.1);
-    let slot = (1usize << level.min(series.pyramid.max_level())) as f64;
-    let mut max = 0.0f64;
-    for (i, b) in items.iter().enumerate() {
-        let x0 = first as f64 + i as f64 * slot - origin_x;
-        let cx = (x0 + slot * 0.5) as f32;
-        let half = (slot * style.body as f64 * 0.5) as f32;
-        let c = if b.close >= b.open {
-            style.up
-        } else {
-            style.down
-        };
-        let color = Rgba((c.0 & !0xff) | alpha as u32);
-        let v = avg_volume(series, level, first, i, b);
-        out.push(Rect::new([cx - half, 0.0], [cx + half, v as f32], color).with_min_px(1.0, 0.0));
-        max = max.max(v);
+    pub fn is_empty(&self) -> bool {
+        self.pyramid.is_empty()
     }
-    max
+    pub fn pyramid(&self) -> &Pyramid<MinMax> {
+        &self.pyramid
+    }
+    pub fn value(&self, idx: usize) -> Option<f64> {
+        self.pyramid.base().get(idx).map(|m| m.min)
+    }
+    pub fn push(&mut self, v: f64) {
+        self.pyramid.push(MinMax::point(v));
+        self.revision += 1;
+    }
+    pub fn update_last(&mut self, v: f64) {
+        self.pyramid.update_last(MinMax::point(v));
+        self.revision += 1;
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    /// (min, max) of finite values over `[s, e)` in `O(log n)`.
+    pub fn range(&self, s: usize, e: usize) -> Option<(f64, f64)> {
+        self.pyramid
+            .query(s, e)
+            .filter(|m| m.min.is_finite() && m.max.is_finite())
+            .map(|m| (m.min, m.max))
+    }
+}
+
+/// Histogram values with optional per-bar colours.
+#[derive(Clone, Debug, Default)]
+pub struct HistogramSeries {
+    pub(crate) values: LineSeries,
+    colors: Vec<Option<Rgba>>,
+    revision: u64,
+}
+
+impl HistogramSeries {
+    pub fn new(values: &[f64]) -> Self {
+        Self {
+            values: LineSeries::new(values),
+            colors: Vec::new(),
+            revision: 0,
+        }
+    }
+    /// Values with a colour each (`None` = the style's colour).
+    pub fn with_colors(values: &[f64], colors: Vec<Option<Rgba>>) -> Self {
+        Self {
+            values: LineSeries::new(values),
+            colors,
+            revision: 0,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+    pub fn values(&self) -> &LineSeries {
+        &self.values
+    }
+    pub fn push(&mut self, v: f64, color: Option<Rgba>) {
+        self.values.push(v);
+        if color.is_some() || !self.colors.is_empty() {
+            self.colors.resize(self.values.len() - 1, None);
+            self.colors.push(color);
+        }
+        self.revision += 1;
+    }
+    pub fn set_color(&mut self, idx: usize, color: Rgba) {
+        if idx >= self.colors.len() {
+            self.colors.resize(idx + 1, None);
+        }
+        self.colors[idx] = Some(color);
+        self.revision += 1;
+    }
+    pub fn color_at(&self, idx: usize) -> Option<Rgba> {
+        self.colors.get(idx).copied().flatten()
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision.wrapping_add(self.values.revision())
+    }
 }
 
 /// Synthetic order-book liquidity for bars `[start, end)`: one heatmap column
@@ -275,58 +325,6 @@ pub fn ema(bars: &[Bar], period: usize) -> Vec<f64> {
         .collect()
 }
 
-/// An indicator line (or any per-bar series) with a min/max pyramid, so
-/// zoomed-out rendering keeps every spike (M4-style decimation).
-#[derive(Clone, Debug, Default)]
-pub struct LineSeries {
-    pub pyramid: Pyramid<MinMax>,
-}
-
-impl LineSeries {
-    pub fn new(values: &[f64]) -> Self {
-        Self {
-            pyramid: Pyramid::build(values.iter().map(|v| MinMax::point(*v)).collect()),
-        }
-    }
-    pub fn push(&mut self, v: f64) {
-        self.pyramid.push(MinMax::point(v))
-    }
-}
-
-/// Lower the visible part of a line at LOD `level` into segments. At level 0
-/// it is the exact polyline; above, each slot contributes its min and max, so
-/// no extreme is ever dropped. Non-finite values break the line.
-pub fn line(
-    series: &LineSeries,
-    level: usize,
-    range: (usize, usize),
-    origin: (f64, f64),
-    color: Rgba,
-    width_px: f32,
-    out: &mut Vec<Segment>,
-) {
-    let level = level.min(series.pyramid.max_level());
-    let (first, items) = series.pyramid.visible(level, range.0, range.1);
-    let slot = (1usize << level) as f64;
-    let mut run: Vec<[f32; 2]> = Vec::with_capacity(items.len() * 2);
-    let flush = |run: &mut Vec<[f32; 2]>, out: &mut Vec<Segment>| {
-        polyline(run, color, width_px, out);
-        run.clear();
-    };
-    for (i, mm) in items.iter().enumerate() {
-        if !mm.min.is_finite() || !mm.max.is_finite() {
-            flush(&mut run, out);
-            continue;
-        }
-        let x = (first as f64 + i as f64 * slot + slot * 0.5 - origin.0) as f32;
-        run.push([x, (mm.min - origin.1) as f32]);
-        if mm.max != mm.min {
-            run.push([x, (mm.max - origin.1) as f32]);
-        }
-    }
-    flush(&mut run, out);
-}
-
 /// Deterministic random-walk bars for demos and benchmarks (1-minute bars).
 pub fn random_walk(n: usize, seed: u64) -> Vec<Bar> {
     let mut state = seed.max(1);
@@ -385,43 +383,33 @@ mod tests {
     fn aggregated_candle_keeps_open_close() {
         let bars = random_walk(64, 1);
         let s = OhlcSeries::new(bars.clone());
-        let top = s.pyramid.level(6)[0];
+        let top = s.pyramid().level(6)[0];
         assert_eq!(top.open, bars[0].open);
         assert_eq!(top.close, bars[63].close);
     }
 
     #[test]
-    fn candles_emit_two_rects_each() {
-        let s = OhlcSeries::new(random_walk(1000, 2));
-        let mut out = Vec::new();
-        let n = candles(
-            &s,
-            2,
-            (100, 200),
-            (100.0, 100.0),
-            &CandleStyle::default(),
-            &mut out,
+    fn revisions_and_time_lookup() {
+        let bars = random_walk(10, 1);
+        let mut s = OhlcSeries::new(bars.clone());
+        let r = s.revision();
+        s.update_last(bars[9]);
+        assert_ne!(s.revision(), r);
+        assert_eq!(s.index_of_time(bars[4].time), Ok(4));
+        assert_eq!(s.index_of_time(bars[4].time + 1), Err(5));
+        let mut l = s.closes();
+        let r = l.revision();
+        l.push(1.0);
+        assert_ne!(l.revision(), r);
+        assert_eq!(l.value(10), Some(1.0));
+        let mut h = HistogramSeries::new(&[1.0]);
+        let r = h.revision();
+        h.push(2.0, Some(Rgba::rgb(1, 2, 3)));
+        assert_ne!(h.revision(), r);
+        assert_eq!(
+            (h.color_at(0), h.color_at(1)),
+            (None, Some(Rgba::rgb(1, 2, 3)))
         );
-        assert_eq!(out.len(), n * 2);
-        assert!((25..=26).contains(&n));
-    }
-
-    #[test]
-    fn line_lod_keeps_spike() {
-        let mut v = vec![1.0; 1024];
-        v[517] = 50.0;
-        let ls = LineSeries::new(&v);
-        let mut out = Vec::new();
-        line(
-            &ls,
-            6,
-            (0, 1024),
-            (0.0, 0.0),
-            Rgba::rgb(1, 2, 3),
-            1.0,
-            &mut out,
-        );
-        assert!(out.iter().any(|s| s.a[1] == 50.0 || s.b[1] == 50.0));
     }
 
     #[test]
@@ -445,24 +433,19 @@ mod tests {
         let mut out = Vec::new();
         let max = volume(
             &s,
-            0,
-            (100, 200),
-            100.0,
             &CandleStyle::default(),
             140,
+            &Lod::new(0, (100, 200), (100.0, 0.0)),
             &mut out,
         );
         assert_eq!(out.len(), 100);
         assert!(max > 0.0 && out.iter().all(|r| r.max[1] as f64 <= max + 1e-3));
-        // per-bar heights are level-independent: level 3 average <= level 0 max
         let mut coarse = Vec::new();
         let cmax = volume(
             &s,
-            3,
-            (96, 200),
-            96.0,
             &CandleStyle::default(),
             140,
+            &Lod::new(3, (96, 200), (96.0, 0.0)),
             &mut coarse,
         );
         assert!(

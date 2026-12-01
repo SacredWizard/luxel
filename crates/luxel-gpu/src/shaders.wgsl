@@ -43,8 +43,10 @@ fn corner(vi: u32) -> vec2<f32> {
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
+    // point: local pixel offset from the centre; segment: (along_px, 0)
     @location(1) uv: vec2<f32>,
-    @location(2) radius_px: f32,
+    // point: (radius_px, shape); segment: (dash_on_px, dash_off_px)
+    @location(2) extra: vec2<f32>,
 };
 
 // Snap a [lo, hi] pixel span to the pixel grid, enforcing a minimum size.
@@ -69,18 +71,24 @@ fn vs_rect(
     @location(1) mx: vec2<f32>,
     @location(2) min_px: vec2<f32>,
     @location(3) color: u32,
+    @location(4) inset_px: f32,
 ) -> VOut {
     let a = to_px(mn);
     let b = to_px(mx);
-    let sx = snap_span(a.x, b.x, min_px.x);
-    let sy = snap_span(a.y, b.y, min_px.y);
+    var sx = snap_span(a.x, b.x, min_px.x);
+    var sy = snap_span(a.y, b.y, min_px.y);
+    // inset (borders): only when the rect stays at least 1px after shrinking
+    if (inset_px > 0.0) {
+        if (sx.y - sx.x > 2.0 * inset_px) { sx = sx + vec2(inset_px, -inset_px); }
+        if (sy.y - sy.x > 2.0 * inset_px) { sy = sy + vec2(inset_px, -inset_px); }
+    }
     let k = corner(vi);
     let px = vec2(mix(sx.x, sx.y, k.x), mix(sy.x, sy.y, k.y));
     var o: VOut;
     o.pos = px_to_clip(px);
     o.color = unpack(color);
     o.uv = vec2(0.0);
-    o.radius_px = 0.0;
+    o.extra = vec2(0.0);
     return o;
 }
 
@@ -91,25 +99,41 @@ fn vs_segment(
     @location(1) b: vec2<f32>,
     @location(2) color: u32,
     @location(3) width_px: f32,
+    @location(4) dash_px: vec2<f32>,
 ) -> VOut {
-    let pa = to_px(a);
-    let pb = to_px(b);
+    var pa = to_px(a);
+    var pb = to_px(b);
+    // Axis-aligned lines (price lines, grids, steps): snap the perpendicular
+    // coordinate to the pixel grid (pixel centres for odd widths) so they are
+    // crisp and can never fall between two pixel rows and vanish.
+    let wpx = floor(max(width_px, 1.0) + 0.5);
+    let centre = select(0.0, 0.5, (u32(wpx) & 1u) == 1u);
+    if (abs(pb.y - pa.y) < 1e-3) {
+        let y = floor(pa.y) + centre;
+        pa.y = y;
+        pb.y = y;
+    } else if (abs(pb.x - pa.x) < 1e-3) {
+        let x = floor(pa.x) + centre;
+        pa.x = x;
+        pb.x = x;
+    }
     var d = pb - pa;
     let len = length(d);
     d = select(vec2(1.0, 0.0), d / len, len > 1e-6);
     let n = vec2(-d.y, d.x);
     let k = corner(vi);
     let hw = max(width_px, 1.0) * 0.5;
-    // extend opaque segments by half-width for clean joins; translucent ones
-    // are not extended, so joints are not blended twice
-    let ext = select(0.0, hw, (color & 255u) == 255u);
+    // extend opaque, solid segments by half-width for clean joins; translucent
+    // or dashed ones are not extended, so joints are not blended twice
+    let solid = dash_px.x <= 0.0;
+    let ext = select(0.0, hw, (color & 255u) == 255u && solid);
     let along = mix(pa - d * ext, pb + d * ext, k.x);
     let px = along + n * (k.y * 2.0 - 1.0) * hw;
     var o: VOut;
     o.pos = px_to_clip(px);
     o.color = unpack(color);
-    o.uv = vec2(0.0);
-    o.radius_px = 0.0;
+    o.uv = vec2(mix(-ext, len + ext, k.x), 0.0);
+    o.extra = dash_px;
     return o;
 }
 
@@ -119,15 +143,38 @@ fn vs_point(
     @location(0) p: vec2<f32>,
     @location(1) color: u32,
     @location(2) radius_px: f32,
+    @location(3) shape: u32,
+    @location(4) offset_px: f32,
 ) -> VOut {
-    let c = to_px(p);
+    let c = to_px(p) + vec2(0.0, offset_px);
     let k = corner(vi) * 2.0 - 1.0;
     let r = max(radius_px, 0.5) + 1.0; // +1px for anti-aliasing
     var o: VOut;
     o.pos = px_to_clip(c + k * r);
     o.color = unpack(color);
     o.uv = k * r;
-    o.radius_px = max(radius_px, 0.5);
+    o.extra = vec2(max(radius_px, 0.5), f32(shape));
+    return o;
+}
+
+@vertex
+fn vs_band(
+    @builtin(vertex_index) vi: u32,
+    @location(0) xs: vec2<f32>,
+    @location(1) ys: vec2<f32>,
+    @location(2) base: f32,
+    @location(3) color_top: u32,
+    @location(4) color_base: u32,
+) -> VOut {
+    let k = corner(vi);
+    let x = mix(xs.x, xs.y, k.x);
+    let top = mix(ys.x, ys.y, k.x);
+    let px = to_px(vec2(x, mix(base, top, k.y)));
+    var o: VOut;
+    o.pos = px_to_clip(px);
+    o.color = mix(unpack(color_base), unpack(color_top), k.y);
+    o.uv = vec2(0.0);
+    o.extra = vec2(0.0);
     return o;
 }
 
@@ -137,8 +184,53 @@ fn fs_solid(i: VOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_segment(i: VOut) -> @location(0) vec4<f32> {
+    let on = i.extra.x;
+    let off = i.extra.y;
+    if (on > 0.0) {
+        let period = on + max(off, 0.0);
+        if (i.uv.x - floor(i.uv.x / period) * period > on) {
+            discard;
+        }
+    }
+    return i.color;
+}
+
+// Signed distance to the half-plane on the left of edge a->b (negative inside).
+fn edge(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let e = b - a;
+    let n = normalize(vec2(e.y, -e.x));
+    return dot(p - a, n);
+}
+
+fn triangle(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {
+    return max(max(edge(p, a, b), edge(p, b, c)), edge(p, c, a));
+}
+
+@fragment
 fn fs_point(i: VOut) -> @location(0) vec4<f32> {
-    let a = clamp(i.radius_px - length(i.uv) + 0.5, 0.0, 1.0);
+    let r = i.extra.x;
+    let shape = u32(i.extra.y + 0.5);
+    let p = i.uv;
+    var d: f32;
+    switch shape {
+        case 1u: { // square
+            d = max(abs(p.x), abs(p.y)) - r * 0.85;
+        }
+        case 2u: { // arrow up (counter-clockwise triangle, apex up)
+            d = triangle(p, vec2(-r, -r * 0.7), vec2(r, -r * 0.7), vec2(0.0, r));
+        }
+        case 3u: { // arrow down
+            d = triangle(p, vec2(r, r * 0.7), vec2(-r, r * 0.7), vec2(0.0, -r));
+        }
+        case 4u: { // diamond
+            d = (abs(p.x) + abs(p.y) - r) * 0.7071;
+        }
+        default: { // circle
+            d = length(p) - r;
+        }
+    }
+    let a = clamp(0.5 - d, 0.0, 1.0);
     if (a <= 0.0) {
         discard;
     }

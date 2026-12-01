@@ -6,7 +6,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use luxel_core::lod_level_for;
-use luxel_finance::{CandleStyle, OhlcSeries, candles, random_walk};
+use luxel_finance::{CandleStyle, Lod, OhlcSeries, candles, random_walk};
 
 fn time<T>(iters: u32, mut f: impl FnMut() -> T) -> f64 {
     let t = Instant::now();
@@ -31,23 +31,26 @@ fn main() {
         let style = CandleStyle::default();
         let mut out = Vec::with_capacity(8192);
         // whole dataset on screen (worst case for naive renderers)
-        let lvl_all = lod_level_for(n as f64 / width_px, 0.25, s.pyramid.max_level());
+        let lvl_all = lod_level_for(n as f64 / width_px, 0.25, s.pyramid().max_level());
         let all = time(200, || {
             out.clear();
             s.price_range(0, n);
-            candles(&s, lvl_all, (0, n), (0.0, 100.0), &style, &mut out)
+            candles(
+                &s,
+                &style,
+                &Lod::new(lvl_all, (0, n), (0.0, 100.0)),
+                &mut out,
+            )
         });
         // typical: last 500 bars
-        let lvl = lod_level_for(500.0 / width_px, 0.25, s.pyramid.max_level());
+        let lvl = lod_level_for(500.0 / width_px, 0.25, s.pyramid().max_level());
         let recent = time(2000, || {
             out.clear();
             s.price_range(n - 500, n);
             candles(
                 &s,
-                lvl,
-                (n - 500, n),
-                ((n - 500) as f64, 100.0),
                 &style,
+                &Lod::new(lvl, (n - 500, n), ((n - 500) as f64, 100.0)),
                 &mut out,
             )
         });
