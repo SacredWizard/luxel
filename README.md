@@ -156,17 +156,19 @@ idiomatic Rust, at millions of bars:
 |---|---|---|
 | Candlestick, Bar, Line, Area, Baseline, Histogram series | `Series::{Candles, Bars, Line, Area, Baseline, Histogram}` with matching style options | ✅ |
 | Line styles (solid/dotted/dashed), step lines, point markers | `LineStyle { dash, line_type, point_markers }` | ✅ |
-| Series markers (arrows, circle, square; above/below/in bar, at price) | `Markers`, `Marker`, `MarkerPosition` (+ diamond; stacking) | ✅ |
+| Series markers (arrows, circle, square; above/below/in bar, at price) | `Markers`, `Marker`, `MarkerPosition` (+ diamond; stacking), on the main series | ✅ |
 | Price lines with title and axis label | `PriceLine` | ✅ |
-| Last-value line and label | `Chart::last_value` | ✅ |
-| `update()` for real-time data | `push` / `update_last` (caches invalidate automatically) | ✅ |
+| Last-value line and label | `Chart::last_value` (main series, as drawn) | ✅ |
+| `update()` for real-time data, shift on new bar | `push` / `update_last` on every series type (caches invalidate automatically); `ChartStyle::follow_new_bars` | ✅ |
 | `fitContent`, `scrollToRealTime`, visible logical range | `ChartState::{fit_content, scroll_to_real_time, set_visible_logical_range}` | ✅ |
 | Coordinate conversions | `ChartState::{logical_to_x, x_to_logical, price_to_y, y_to_price}` | ✅ |
-| Click / crosshair-move / visible-range-change events | `ChartResponse::{clicked, hovered, visible_range_changed}` | ✅ |
+| Click / crosshair-move / visible-range-change events | `ChartResponse::{clicked, hovered, visible_range_changed}` (hit = main-series bar + price) | ✅ |
 | Custom price and time formatters | `Chart::{price_formatter, time_formatter}` | ✅ |
 | Light / dark themes | `ChartStyle::{light, dark}` | ✅ |
 | Log, percentage and indexed-to-100 price scales | `PriceMap::Log` exists in lowering; widget support next | 🔜 |
 | Multiple panes, left/right/overlay price scales | volume pane only so far | 🔜 |
+| Time-based ranges and coordinates (`setVisibleRange`, `timeToCoordinate`) | bar-index API today; `OhlcSeries::index_of_time` converts | 🔜 |
+| Curved lines, series title/visibility, per-series last value, scale margins, crosshair modes | | 🔜 |
 | Time zones, watermark, screenshot API, plugins | | 🔜 |
 | Millions of bars, order-book heatmap, native desktop | ✅ (beyond lightweight-charts) | ✅ |
 

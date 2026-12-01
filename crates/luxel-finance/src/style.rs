@@ -141,6 +141,8 @@ pub struct BaselineStyle {
     pub width_px: f32,
     pub dash: LineDash,
     pub line_type: LineType,
+    /// Dot radius at every point when zoomed in (like [`LineStyle::point_markers`]).
+    pub point_markers: Option<f32>,
 }
 
 impl BaselineStyle {
@@ -155,6 +157,7 @@ impl BaselineStyle {
             width_px: 2.0,
             dash: LineDash::Solid,
             line_type: LineType::Simple,
+            point_markers: None,
         }
     }
 }

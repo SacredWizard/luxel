@@ -256,8 +256,10 @@ pub fn area(
     series: &LineSeries,
     style: &AreaStyle,
     ctx: &Lod,
+    zoomed_in: bool,
     bands: &mut Vec<Band>,
     segs: &mut Vec<Segment>,
+    dots: &mut Vec<Point>,
 ) {
     // fills use one value per slot (never the envelope zigzag)
     let pts = points(series, LineLod::Last, ctx);
@@ -265,7 +267,7 @@ pub fn area(
     for run in runs(&pts, style.line.line_type, ctx) {
         luxel_core::prims::area(&run, floor, style.top, style.bottom, bands);
     }
-    line(series, &style.line, ctx, false, segs, &mut Vec::new());
+    line(series, &style.line, ctx, zoomed_in, segs, dots);
 }
 
 /// Lower a baseline series: line and fills split exactly where the values
@@ -274,8 +276,10 @@ pub fn baseline(
     series: &LineSeries,
     style: &BaselineStyle,
     ctx: &Lod,
+    zoomed_in: bool,
     bands: &mut Vec<Band>,
     segs: &mut Vec<Segment>,
+    dots: &mut Vec<Point>,
 ) {
     let Some(base) = ctx.y(style.base_value) else {
         return;
@@ -283,6 +287,21 @@ pub fn baseline(
     let pts = points(series, LineLod::Last, ctx);
     let dash = style.dash.pattern(style.width_px);
     for run in runs(&pts, style.line_type, ctx) {
+        if let (Some(r), true) = (style.point_markers, zoomed_in) {
+            let step = if style.line_type == LineType::WithSteps {
+                2
+            } else {
+                1
+            };
+            dots.extend(run.iter().step_by(step).map(|p| {
+                let c = if p[1] >= base {
+                    style.top_line
+                } else {
+                    style.bottom_line
+                };
+                Point::new(*p, c, r)
+            }));
+        }
         for w in run.windows(2) {
             let (a, b) = (w[0], w[1]);
             let (da, db) = (a[1] - base, b[1] - base);
@@ -320,25 +339,25 @@ pub fn baseline(
 }
 
 /// Lower a histogram: one column per slot from `style.base` to the slot's
-/// value with the largest magnitude (so peaks survive zooming out).
+/// value with the largest magnitude (so peaks survive zooming out), coloured
+/// like the bar that produced that value.
 pub fn histogram(series: &HistogramSeries, style: &HistogramStyle, ctx: &Lod, out: &mut Vec<Rect>) {
-    let p = series.values.pyramid();
+    let p = series.pyramid();
     let (k, slot) = level_slot(ctx.level, p.max_level());
     let (first, items) = p.visible(k, ctx.window.0, ctx.window.1);
     let Some(base) = ctx.y(style.base) else {
         return;
     };
     let half = (slot * style.width as f64 * 0.5) as f32;
-    for (i, mm) in items.iter().enumerate() {
-        let v = if (mm.max - style.base).abs() >= (mm.min - style.base).abs() {
-            mm.max
+    for (i, pk) in items.iter().enumerate() {
+        let (v, at) = if (pk.max - style.base).abs() >= (pk.min - style.base).abs() {
+            (pk.max, pk.max_at)
         } else {
-            mm.min
+            (pk.min, pk.min_at)
         };
         let Some(y) = ctx.y(v) else { continue };
         let start = first + i * slot as usize;
-        let last = (start + slot as usize).min(series.len()).saturating_sub(1);
-        let color = series.color_at(last).unwrap_or(style.color);
+        let color = series.color_at(at).unwrap_or(style.color);
         let cx = ctx.x(start as f64 + slot * 0.5);
         out.push(
             Rect::new([cx - half, base.min(y)], [cx + half, base.max(y)], color)
@@ -520,8 +539,10 @@ mod tests {
             &ls,
             &BaselineStyle::new(2.0),
             &ctx(0, (0, 2)),
+            true,
             &mut bands,
             &mut segs,
+            &mut Vec::new(),
         );
         assert_eq!(bands.len(), 2);
         assert_eq!(segs.len(), 2);
@@ -533,13 +554,21 @@ mod tests {
     fn area_fills_to_floor() {
         let ls = LineSeries::new(&[1.0, 2.0, 3.0]);
         let (mut bands, mut segs) = (Vec::new(), Vec::new());
+        let mut dots = Vec::new();
+        let st = AreaStyle {
+            line: LineStyle::default().point_markers(2.0),
+            ..AreaStyle::default()
+        };
         area(
             &ls,
-            &AreaStyle::default(),
+            &st,
             &ctx(0, (0, 3)),
+            true,
             &mut bands,
             &mut segs,
+            &mut dots,
         );
+        assert_eq!(dots.len(), 3, "area honours point markers");
         assert_eq!(bands.len(), 2);
         assert!(bands.iter().all(|b| b.base == -10.0));
     }
@@ -547,7 +576,8 @@ mod tests {
     #[test]
     fn histogram_keeps_largest_magnitude_and_colors() {
         let mut h = HistogramSeries::new(&[1.0, -9.0, 2.0, 3.0]);
-        h.set_color(3, Rgba::rgb(1, 1, 1));
+        h.set_color(1, Rgba::rgb(1, 1, 1));
+        h.set_color(3, Rgba::rgb(2, 2, 2));
         let mut out = Vec::new();
         histogram(&h, &HistogramStyle::default(), &ctx(2, (0, 4)), &mut out);
         assert_eq!(out.len(), 1);
@@ -555,7 +585,7 @@ mod tests {
         assert_eq!(
             out[0].color,
             Rgba::rgb(1, 1, 1),
-            "colour of the slot's last bar"
+            "colour of the bar that made the peak"
         );
     }
 

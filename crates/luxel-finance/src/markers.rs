@@ -128,7 +128,10 @@ pub fn markers<'a>(
     // needs the pixels used on each side of the current slot (O(markers)).
     let mut cur_slot = usize::MAX;
     let mut used_side = [0.0f32; 3]; // below, centre, above
-    for m in markers.in_range(ctx.window.0, ctx.window.1.min(series.len())) {
+    // start at the beginning of the slot holding window.0, so stacking in a
+    // partially windowed slot counts every marker drawn in it
+    let start = (ctx.window.0 >> k) << k;
+    for m in markers.in_range(start, ctx.window.1.min(series.len())) {
         let si = m.index >> k;
         let Some(b) = level.get(si) else { continue };
         let r = marker_radius(m.shape, m.size);

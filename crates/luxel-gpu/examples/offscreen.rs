@@ -151,8 +151,10 @@ fn main() {
         &closes,
         &AreaStyle::new(blue),
         &ctx,
+        false,
         &mut p3.bands,
         &mut p3.segs,
+        &mut p3.pts,
     );
 
     // panel 4: baseline around the mid price + histogram of close-to-close moves
@@ -196,8 +198,10 @@ fn main() {
         &closes,
         &BaselineStyle::new(mid),
         &ctx,
+        false,
         &mut p4.bands,
         &mut p4.segs,
+        &mut p4.pts,
     );
 
     let panels = [p1, p2, p3, p4];

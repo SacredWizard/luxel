@@ -24,6 +24,11 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Stamps for GPU uploads are unique per process, so a new `ChartState`
+/// (or a second chart) can never reuse a stamp an old one left on the GPU.
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 
 use egui::{Align2, Color32, FontId, Pos2, Rect as ERect, Sense, Ui};
 use egui_wgpu::wgpu;
@@ -80,7 +85,9 @@ struct PaneCallback {
     layers: Vec<(u16, Arc<Instances>)>,
     stamp: u64,
     transform: GpuTransform,
-    size_points: egui::Vec2,
+    /// Pane rectangle in points; the GPU viewport is the same rect rounded
+    /// to whole pixels the way egui-wgpu rounds it.
+    rect: ERect,
 }
 
 impl egui_wgpu::CallbackTrait for PaneCallback {
@@ -97,7 +104,10 @@ impl egui_wgpu::CallbackTrait for PaneCallback {
         };
         let Resources { renderer, layers } = r;
         let ppp = screen.pixels_per_point;
-        let size = [self.size_points.x * ppp, self.size_points.y * ppp];
+        let size = [
+            (self.rect.max.x * ppp).round() - (self.rect.min.x * ppp).round(),
+            (self.rect.max.y * ppp).round() - (self.rect.min.y * ppp).round(),
+        ];
         for (slot, inst) in &self.layers {
             let (layer, stamp) = layers
                 .entry((self.id, *slot))
@@ -157,6 +167,9 @@ pub struct ChartStyle {
     /// Empty bars kept to the right of the last bar by `scroll_to_real_time`
     /// and `fit_content`.
     pub right_offset: f64,
+    /// When new bars arrive while the latest bar is in view, scroll so it
+    /// stays in view (lightweight-charts' `shiftVisibleRangeOnNewBar`).
+    pub follow_new_bars: bool,
 }
 
 impl ChartStyle {
@@ -172,6 +185,7 @@ impl ChartStyle {
             heatmap_threshold: 0.12,
             candles_per_px: 0.25,
             right_offset: 5.0,
+            follow_new_bars: true,
         }
     }
     pub fn light() -> Self {
@@ -203,6 +217,8 @@ struct CacheKey {
     content: u64,
     row_step: usize,
     y_window: (f64, f64),
+    /// Point markers are only built when zoomed in.
+    zoomed_in: bool,
 }
 
 /// A critically damped spring (value + velocity) for smooth axis fitting.
@@ -272,6 +288,8 @@ pub struct ChartState {
     pending: Option<Pending>,
     geom: Geometry,
     last_x: (f64, f64),
+    /// Series length at the previous frame (to follow new bars).
+    prev_n: usize,
 }
 
 /// A camera request that needs the series length (applied on next show).
@@ -298,6 +316,7 @@ impl Default for ChartState {
             pending: None,
             geom: Geometry::default(),
             last_x: (0.0, 0.0),
+            prev_n: 0,
         }
     }
 }
@@ -321,8 +340,8 @@ impl ChartState {
     /// Fit all bars on screen (with the style's right offset). Like
     /// lightweight-charts' `timeScale().fitContent()`.
     pub fn fit_content(&mut self) {
-        self.pending = Some(Pending::FitContent);
         self.placed = true;
+        self.pending = Some(Pending::FitContent);
     }
 
     /// Scroll so the latest bar is visible, keeping the zoom. Like
@@ -335,21 +354,22 @@ impl ChartState {
     /// Visible range in bar positions (fractional indices), like
     /// `timeScale().getVisibleLogicalRange()`.
     pub fn visible_logical_range(&self) -> (f64, f64) {
-        self.cam.x
+        (self.cam.x.0 - 0.5, self.cam.x.1 - 0.5)
     }
 
     /// Set the visible range in bar positions.
     pub fn set_visible_logical_range(&mut self, from: f64, to: f64) {
         if to > from {
-            self.cam.x = (from, to);
+            self.cam.x = (from + 0.5, to + 0.5);
             self.placed = true;
+            self.pending = None;
         }
     }
 
     /// Screen x (egui points) of a bar position, or `None` before the first frame.
     pub fn logical_to_x(&self, logical: f64) -> Option<f32> {
         (self.geom.ppp > 0.0).then(|| {
-            self.geom.price.min.x + (self.cam.to_px(logical, 0.0).0 / self.geom.ppp) as f32
+            self.geom.price.min.x + (self.cam.to_px(logical + 0.5, 0.0).0 / self.geom.ppp) as f32
         })
     }
 
@@ -359,6 +379,7 @@ impl ChartState {
             self.cam
                 .from_px((x - self.geom.price.min.x) as f64 * self.geom.ppp, 0.0)
                 .0
+                - 0.5
         })
     }
 
@@ -378,6 +399,7 @@ impl ChartState {
     }
 
     fn snap_axes(&mut self) {
+        self.pending = None; // the latest explicit camera call wins
         self.y_lo = None; // fit instantly on the next frame
         self.vol = None;
         self.placed = true;
@@ -481,21 +503,8 @@ impl Series<'_> {
                 .range(s, e.min(x.len()))
                 .map(|(a, b)| (a.min(st.base_value), b.max(st.base_value))),
             Series::Histogram(x, st) => x
-                .values()
                 .range(s, e.min(x.len()))
                 .map(|(a, b)| (a.min(st.base), b.max(st.base))),
-        }
-    }
-
-    /// Colour used for this series' crosshair dot / legend.
-    fn color(&self) -> Rgba {
-        match self {
-            Series::Candles(_, s) => s.up,
-            Series::Bars(_, s) => s.up,
-            Series::Line(_, s) => s.color,
-            Series::Area(_, s) => s.line.color,
-            Series::Baseline(_, s) => s.top_line,
-            Series::Histogram(_, s) => s.color,
         }
     }
 }
@@ -504,6 +513,9 @@ impl Series<'_> {
 pub struct Chart<'a> {
     id: egui::Id,
     main: &'a OhlcSeries,
+    /// How the main series is drawn (`None` = hidden).
+    main_draw: Option<Series<'a>>,
+    /// Additional series, in draw order after the main one.
     series: Vec<Series<'a>>,
     heatmap: Option<&'a Heatmap>,
     volume: bool,
@@ -522,7 +534,8 @@ impl<'a> Chart<'a> {
         Self {
             id: egui::Id::new(id_salt),
             main,
-            series: vec![Series::Candles(main, CandleStyle::default())],
+            main_draw: Some(Series::Candles(main, CandleStyle::default())),
+            series: Vec::new(),
             heatmap: None,
             volume: false,
             markers: None,
@@ -537,13 +550,13 @@ impl<'a> Chart<'a> {
     /// Replace how the main series is drawn (`None` = hidden, e.g. to draw
     /// it yourself as a line or area of [`OhlcSeries::closes`]).
     pub fn main(mut self, how: Option<Series<'a>>) -> Self {
-        match how {
-            Some(s) => self.series[0] = s,
-            None => {
-                self.series.remove(0);
-            }
-        }
+        self.main_draw = how;
         self
+    }
+
+    /// The main series (if drawn) followed by the added ones, in draw order.
+    fn all_series(&self) -> impl Iterator<Item = &Series<'a>> {
+        self.main_draw.iter().chain(self.series.iter())
     }
 
     /// Draw the main series as OHLC bars.
@@ -631,7 +644,7 @@ impl<'a> Chart<'a> {
             self.main.revision(),
         )
             .hash(&mut h);
-        for s in &self.series {
+        for s in self.all_series() {
             (s.addr(), s.revision(), s.style_debug()).hash(&mut h);
         }
         if let Some(hm) = self.heatmap {
@@ -674,6 +687,9 @@ impl<'a> Chart<'a> {
     pub fn show(self, ui: &mut Ui, state: &mut ChartState) -> ChartResponse {
         let n = self.main.len();
         let style = &self.style;
+        // scope the id to this ui so two charts with the same salt in
+        // different places don't share GPU layers
+        let id = ui.make_persistent_id(self.id);
         let full = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(full, Sense::click_and_drag());
         if n == 0 || full.width() < 80.0 || full.height() < 60.0 {
@@ -692,6 +708,12 @@ impl<'a> Chart<'a> {
             match p {
                 Pending::FitContent => state.cam.x = (0.0, n as f64 + style.right_offset),
                 Pending::RealTime => {
+                    // before the first real frame the width is meaningless
+                    let w = if state.geom.ppp > 0.0 && w >= 2.0 {
+                        w
+                    } else {
+                        300.0
+                    };
                     let end = n as f64 + style.right_offset;
                     state.cam.x = (end - w, end);
                 }
@@ -756,6 +778,15 @@ impl<'a> Chart<'a> {
         } else if state.cam.x.0 > n as f64 - 1.0 {
             state.cam.x = (n as f64 - 1.0, n as f64 - 1.0 + w);
         }
+        if style.follow_new_bars
+            && state.prev_n > 0
+            && n > state.prev_n
+            && state.cam.x.1 >= state.prev_n as f64 - 0.5
+        {
+            let d = (n - state.prev_n) as f64;
+            state.cam.x = (state.cam.x.0 + d, state.cam.x.1 + d);
+        }
+        state.prev_n = n;
         let visible_range_changed = state.cam.x != state.last_x;
         state.last_x = state.cam.x;
 
@@ -785,8 +816,7 @@ impl<'a> Chart<'a> {
         let t = style.y_smooth_secs as f64;
         let mut animating = false;
         let fit_range = self
-            .series
-            .iter()
+            .all_series()
             .filter_map(|s| s.range(fit.0, fit.1))
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
             .or_else(|| self.main.price_range(fit.0, fit.1));
@@ -821,8 +851,10 @@ impl<'a> Chart<'a> {
             (rows_per_px / 0.5).ceil().max(1.0) as usize
         });
         let vis_y = state.cam.y;
+        let zoomed_in = state.cam.x_per_px() < 1.0 / 6.0;
         let fits = |k: &CacheKey| {
             k.level == level
+                && k.zoomed_in == zoomed_in
                 && k.content == content
                 && k.row_step == row_step
                 && vis.0 >= k.window.0
@@ -851,6 +883,7 @@ impl<'a> Chart<'a> {
                 content,
                 row_step,
                 y_window,
+                zoomed_in,
             };
             let lod = Lod {
                 floor: y_window.0,
@@ -872,8 +905,7 @@ impl<'a> Chart<'a> {
                 );
                 layers.push((0, Arc::new(inst)));
             }
-            let zoomed_in = state.cam.x_per_px() < 1.0 / 6.0;
-            for (i, s) in self.series.iter().enumerate() {
+            for (i, s) in self.all_series().enumerate() {
                 let mut inst = Instances::default();
                 match s {
                     Series::Candles(x, st) => {
@@ -885,10 +917,24 @@ impl<'a> Chart<'a> {
                     Series::Line(x, st) => {
                         line(x, st, &lod, zoomed_in, &mut inst.segs, &mut inst.pts)
                     }
-                    Series::Area(x, st) => area(x, st, &lod, &mut inst.bands, &mut inst.segs),
-                    Series::Baseline(x, st) => {
-                        baseline(x, st, &lod, &mut inst.bands, &mut inst.segs)
-                    }
+                    Series::Area(x, st) => area(
+                        x,
+                        st,
+                        &lod,
+                        zoomed_in,
+                        &mut inst.bands,
+                        &mut inst.segs,
+                        &mut inst.pts,
+                    ),
+                    Series::Baseline(x, st) => baseline(
+                        x,
+                        st,
+                        &lod,
+                        zoomed_in,
+                        &mut inst.bands,
+                        &mut inst.segs,
+                        &mut inst.pts,
+                    ),
                     Series::Histogram(x, st) => histogram(x, st, &lod, &mut inst.rects),
                 }
                 layers.push((1 + i as u16, Arc::new(inst)));
@@ -897,16 +943,10 @@ impl<'a> Chart<'a> {
             let mut over = Instances::default();
             price_lines(&self.price_lines, &lod, &mut over.segs);
             if self.last_value
-                && let Some(b) = self.main.bars().last()
+                && let Some((v, c)) = self.last_point()
             {
-                let c = if b.close >= b.open {
-                    CandleStyle::default().up
-                } else {
-                    CandleStyle::default().down
-                };
-                let c = self.main_color(b).unwrap_or(c);
                 hline(
-                    b.close,
+                    v,
                     c,
                     1.0,
                     LineDash::Dotted.pattern(1.0),
@@ -927,7 +967,7 @@ impl<'a> Chart<'a> {
                 layers.iter().map(|l| l.1.count()).sum::<usize>() + vol_inst.count();
             state.price_layers = layers;
             state.vol_layer = Arc::new(vol_inst);
-            state.stamp = state.stamp.wrapping_add(1);
+            state.stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
             state.cache = Some(key);
             state.stats.build_ms = now_ms() - t0;
             state.stats.rebuilds += 1;
@@ -940,7 +980,7 @@ impl<'a> Chart<'a> {
         if let Some(m) = self.markers
             && m.in_range(vis.0, vis.1).len() <= 200
         {
-            let lod = Lod::new(level, vis, key.origin);
+            let lod = Lod::new(level, (vis.0 / slot * slot, vis.1), key.origin);
             markers(self.main, m, &lod, &mut Vec::new(), &mut marker_labels);
         }
 
@@ -1007,11 +1047,11 @@ impl<'a> Chart<'a> {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             price,
             PaneCallback {
-                id: self.id,
+                id,
                 layers: state.price_layers.clone(),
                 stamp: state.stamp,
                 transform: state.cam.gpu_transform(key.origin),
-                size_points: price.size(),
+                rect: price,
             },
         ));
         if let Some(vmax) = vol_max {
@@ -1023,11 +1063,11 @@ impl<'a> Chart<'a> {
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 vol,
                 PaneCallback {
-                    id: self.id.with("volume"),
+                    id: id.with("volume"),
                     layers: vec![(0, state.vol_layer.clone())],
                     stamp: state.stamp,
                     transform: vcam.gpu_transform((key.origin.0, 0.0)),
-                    size_points: vol.size(),
+                    rect: vol,
                 },
             ));
         }
@@ -1068,12 +1108,11 @@ impl<'a> Chart<'a> {
             }
         }
         if self.last_value
-            && let Some(b) = self.main.bars().last()
+            && let Some((v, c)) = self.last_point()
         {
-            let y = y_of(b.close);
+            let y = y_of(v);
             if (price.min.y..=price.max.y).contains(&y) {
-                let c = self.main_color(b).unwrap_or(CandleStyle::default().up);
-                labels.push((y, c, self.fmt_price(b.close, label_dec)));
+                labels.push((y, c, self.fmt_price(v, label_dec)));
             }
         }
         labels.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1153,7 +1192,7 @@ impl<'a> Chart<'a> {
 
     /// The candle style of the main series (for volume colours).
     fn candle_style(&self) -> CandleStyle {
-        match self.series.first() {
+        match self.main_draw.as_ref() {
             Some(Series::Candles(_, st)) => *st,
             Some(Series::Bars(_, st)) => CandleStyle {
                 up: st.up,
@@ -1164,20 +1203,34 @@ impl<'a> Chart<'a> {
         }
     }
 
-    /// Up/down colour of the main series for a bar.
-    fn main_color(&self, b: &Bar) -> Option<Rgba> {
+    /// Last value and colour of the main series as drawn (`None` if hidden).
+    fn last_point(&self) -> Option<(f64, Rgba)> {
+        let b = *self.main.bars().last()?;
         let cs = self.candle_style();
-        let first = self.series.first()?;
-        Some(match first {
+        let last_of = |l: &LineSeries| l.len().checked_sub(1).and_then(|i| l.value(i));
+        match self.main_draw.as_ref()? {
             Series::Candles(..) | Series::Bars(..) => {
-                if b.close >= b.open {
-                    cs.up
-                } else {
-                    cs.down
-                }
+                Some((b.close, if b.close >= b.open { cs.up } else { cs.down }))
             }
-            other => other.color(),
-        })
+            Series::Line(l, st) => Some((last_of(l)?, st.color)),
+            Series::Area(l, st) => Some((last_of(l)?, st.line.color)),
+            Series::Baseline(l, st) => {
+                let v = last_of(l)?;
+                Some((
+                    v,
+                    if v >= st.base_value {
+                        st.top_line
+                    } else {
+                        st.bottom_line
+                    },
+                ))
+            }
+            Series::Histogram(h, st) => {
+                let i = h.len().checked_sub(1)?;
+                Some((h.value(i)?, h.color_at(i).unwrap_or(st.color)))
+            }
+        }
+        .filter(|(v, _)| v.is_finite())
     }
 }
 
@@ -1206,7 +1259,29 @@ fn now_ms() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::Spring;
+    use super::{ChartState, ERect, Geometry, Pos2, Spring};
+
+    #[test]
+    fn logical_coordinates_match_lightweight_charts() {
+        // bar i is centred at logical i
+        let mut st = ChartState::default();
+        st.cam.x = (10.0, 20.0);
+        st.cam.size_px = (100.0, 100.0);
+        st.geom = Geometry {
+            price: ERect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0)),
+            ppp: 1.0,
+        };
+        assert_eq!(st.logical_to_x(9.5), Some(0.0));
+        assert_eq!(st.x_to_logical(0.0), Some(9.5));
+        assert_eq!(st.visible_logical_range(), (9.5, 19.5));
+        st.set_visible_logical_range(0.0, 10.0);
+        assert_eq!(st.visible_logical_range(), (0.0, 10.0));
+        assert_eq!(
+            ChartState::default().logical_to_x(1.0),
+            None,
+            "no geometry before first frame"
+        );
+    }
 
     #[test]
     fn spring_settles_without_overshoot() {

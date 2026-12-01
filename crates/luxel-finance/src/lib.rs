@@ -169,44 +169,106 @@ impl LineSeries {
     }
 }
 
+/// Min and max of a span of values with the index of each, so a zoomed-out
+/// histogram column can take the colour of the bar that produced it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Peak {
+    pub min: f64,
+    pub min_at: usize,
+    pub max: f64,
+    pub max_at: usize,
+}
+
+impl Peak {
+    pub fn point(v: f64, at: usize) -> Self {
+        Self {
+            min: v,
+            min_at: at,
+            max: v,
+            max_at: at,
+        }
+    }
+}
+
+impl Aggregate for Peak {
+    /// NaN-aware: a NaN side never wins.
+    #[inline]
+    fn merge(&self, next: &Self) -> Self {
+        let (min, min_at) = if next.min < self.min || self.min.is_nan() {
+            (next.min, next.min_at)
+        } else {
+            (self.min, self.min_at)
+        };
+        let (max, max_at) = if next.max > self.max || self.max.is_nan() {
+            (next.max, next.max_at)
+        } else {
+            (self.max, self.max_at)
+        };
+        Self {
+            min,
+            min_at,
+            max,
+            max_at,
+        }
+    }
+}
+
 /// Histogram values with optional per-bar colours.
 #[derive(Clone, Debug, Default)]
 pub struct HistogramSeries {
-    pub(crate) values: LineSeries,
+    pyramid: Pyramid<Peak>,
     colors: Vec<Option<Rgba>>,
     revision: u64,
 }
 
 impl HistogramSeries {
     pub fn new(values: &[f64]) -> Self {
-        Self {
-            values: LineSeries::new(values),
-            colors: Vec::new(),
-            revision: 0,
-        }
+        Self::with_colors(values, Vec::new())
     }
     /// Values with a colour each (`None` = the style's colour).
     pub fn with_colors(values: &[f64], colors: Vec<Option<Rgba>>) -> Self {
+        let peaks = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Peak::point(*v, i))
+            .collect();
         Self {
-            values: LineSeries::new(values),
+            pyramid: Pyramid::build(peaks),
             colors,
             revision: 0,
         }
     }
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.pyramid.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.pyramid.is_empty()
     }
-    pub fn values(&self) -> &LineSeries {
-        &self.values
+    pub fn pyramid(&self) -> &Pyramid<Peak> {
+        &self.pyramid
     }
+    pub fn value(&self, idx: usize) -> Option<f64> {
+        self.pyramid.base().get(idx).map(|p| p.min)
+    }
+    /// Append a value (real-time).
     pub fn push(&mut self, v: f64, color: Option<Rgba>) {
-        self.values.push(v);
+        let at = self.len();
+        self.pyramid.push(Peak::point(v, at));
         if color.is_some() || !self.colors.is_empty() {
-            self.colors.resize(self.values.len() - 1, None);
+            self.colors.resize(at, None);
             self.colors.push(color);
+        }
+        self.revision += 1;
+    }
+    /// Replace the last value (the still forming bar).
+    pub fn update_last(&mut self, v: f64, color: Option<Rgba>) {
+        let Some(at) = self.len().checked_sub(1) else {
+            return self.push(v, color);
+        };
+        self.pyramid.update_last(Peak::point(v, at));
+        if color.is_some() || at < self.colors.len() {
+            self.colors.resize(at + 1, None);
+            self.colors[at] = color;
         }
         self.revision += 1;
     }
@@ -221,7 +283,14 @@ impl HistogramSeries {
         self.colors.get(idx).copied().flatten()
     }
     pub fn revision(&self) -> u64 {
-        self.revision.wrapping_add(self.values.revision())
+        self.revision
+    }
+    /// (min, max) of finite values over `[s, e)` in `O(log n)`.
+    pub fn range(&self, s: usize, e: usize) -> Option<(f64, f64)> {
+        self.pyramid
+            .query(s, e)
+            .filter(|p| p.min.is_finite() && p.max.is_finite())
+            .map(|p| (p.min, p.max))
     }
 }
 
@@ -410,6 +479,9 @@ mod tests {
             (h.color_at(0), h.color_at(1)),
             (None, Some(Rgba::rgb(1, 2, 3)))
         );
+        h.update_last(5.0, None);
+        assert_eq!((h.value(1), h.color_at(1)), (Some(5.0), None));
+        assert_eq!(h.range(0, 2), Some((1.0, 5.0)));
     }
 
     #[test]

@@ -112,7 +112,7 @@ impl Renderer {
             rect: make("vs_rect", "fs_solid", size_of::<Rect>(), &RECT_ATTRS),
             segment: make("vs_segment", "fs_segment", size_of::<Segment>(), &SEG_ATTRS),
             point: make("vs_point", "fs_point", size_of::<Point>(), &POINT_ATTRS),
-            band: make("vs_band", "fs_solid", size_of::<Band>(), &BAND_ATTRS),
+            band: make("vs_band", "fs_band", size_of::<Band>(), &BAND_ATTRS),
             layout,
         }
     }

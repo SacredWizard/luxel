@@ -47,6 +47,12 @@ struct VOut {
     @location(1) uv: vec2<f32>,
     // point: (radius_px, shape); segment: (dash_on_px, dash_off_px)
     @location(2) extra: vec2<f32>,
+    // band only: (x0, x1, top0, top1) in pixels
+    @location(3) band: vec4<f32>,
+    // band only: (base_px, pixel x, pixel y, 0)
+    @location(4) band2: vec4<f32>,
+    // band only: colour at the base (location 0 holds the top colour)
+    @location(5) color2: vec4<f32>,
 };
 
 // Snap a [lo, hi] pixel span to the pixel grid, enforcing a minimum size.
@@ -89,6 +95,9 @@ fn vs_rect(
     o.color = unpack(color);
     o.uv = vec2(0.0);
     o.extra = vec2(0.0);
+    o.band = vec4(0.0);
+    o.band2 = vec4(0.0);
+    o.color2 = vec4(0.0);
     return o;
 }
 
@@ -106,14 +115,15 @@ fn vs_segment(
     // Axis-aligned lines (price lines, grids, steps): snap the perpendicular
     // coordinate to the pixel grid (pixel centres for odd widths) so they are
     // crisp and can never fall between two pixel rows and vanish.
+    // odd widths centre on a pixel centre, even widths on the nearest boundary
     let wpx = floor(max(width_px, 1.0) + 0.5);
-    let centre = select(0.0, 0.5, (u32(wpx) & 1u) == 1u);
+    let odd = (u32(wpx) & 1u) == 1u;
     if (abs(pb.y - pa.y) < 1e-3) {
-        let y = floor(pa.y) + centre;
+        let y = select(floor(pa.y + 0.5), floor(pa.y) + 0.5, odd);
         pa.y = y;
         pb.y = y;
     } else if (abs(pb.x - pa.x) < 1e-3) {
-        let x = floor(pa.x) + centre;
+        let x = select(floor(pa.x + 0.5), floor(pa.x) + 0.5, odd);
         pa.x = x;
         pb.x = x;
     }
@@ -132,8 +142,14 @@ fn vs_segment(
     var o: VOut;
     o.pos = px_to_clip(px);
     o.color = unpack(color);
-    o.uv = vec2(mix(-ext, len + ext, k.x), 0.0);
+    // dash phase in screen space (distance along the direction from the
+    // viewport origin): continuous across a polyline's segments and fixed
+    // while panning, instead of restarting at every segment start
+    o.uv = vec2(dot(along, d), 0.0);
     o.extra = dash_px;
+    o.band = vec4(0.0);
+    o.band2 = vec4(0.0);
+    o.color2 = vec4(0.0);
     return o;
 }
 
@@ -154,6 +170,9 @@ fn vs_point(
     o.color = unpack(color);
     o.uv = k * r;
     o.extra = vec2(max(radius_px, 0.5), f32(shape));
+    o.band = vec4(0.0);
+    o.band2 = vec4(0.0);
+    o.color2 = vec4(0.0);
     return o;
 }
 
@@ -170,12 +189,29 @@ fn vs_band(
     let x = mix(xs.x, xs.y, k.x);
     let top = mix(ys.x, ys.y, k.x);
     let px = to_px(vec2(x, mix(base, top, k.y)));
+    let p0 = to_px(vec2(xs.x, ys.x));
+    let p1 = to_px(vec2(xs.y, ys.y));
     var o: VOut;
     o.pos = px_to_clip(px);
-    o.color = mix(unpack(color_base), unpack(color_top), k.y);
+    o.color = unpack(color_top);
+    o.color2 = unpack(color_base);
     o.uv = vec2(0.0);
     o.extra = vec2(0.0);
+    // the gradient is evaluated per pixel against the sloped top edge, so
+    // it has no seam along the quad's diagonal
+    o.band = vec4(p0.x, p1.x, p0.y, p1.y);
+    o.band2 = vec4(to_px(vec2(x, base)).y, px.x, px.y, 0.0);
     return o;
+}
+
+@fragment
+fn fs_band(i: VOut) -> @location(0) vec4<f32> {
+    let span = i.band.y - i.band.x;
+    let f = select(0.0, clamp((i.band2.y - i.band.x) / span, 0.0, 1.0), abs(span) > 1e-6);
+    let top = mix(i.band.z, i.band.w, f);
+    let h = top - i.band2.x;
+    let t = select(1.0, clamp((i.band2.z - i.band2.x) / h, 0.0, 1.0), abs(h) > 1e-6);
+    return mix(i.color2, i.color, t);
 }
 
 @fragment
