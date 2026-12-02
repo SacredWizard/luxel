@@ -146,10 +146,26 @@ impl Point {
     }
 }
 
+/// Where a [`Band`]'s gradient ends (it always starts at the base).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BandGradient {
+    /// `color_top` at the band's own top edge: each band is shaded relative
+    /// to its own height (stacked areas, streamgraphs, ribbons).
+    #[default]
+    Edge = 0,
+    /// `color_top` at the viewport edge on the band's side of the base (the
+    /// top edge for bands above it, the bottom edge for bands below), with
+    /// the base clamped into the viewport. The shade then depends only on
+    /// screen height, so a row of bands reads as one smooth fill, as in
+    /// lightweight-charts' area and baseline series.
+    Viewport = 1,
+}
+
 /// Vertical band between `base` and a sloped top edge from `(x0, y0)` to
-/// `(x1, y1)`, with a vertical gradient from `color_top` (at the edge) to
-/// `color_base` (at the base). Area, baseline, stacked-area and streamgraph
-/// fills are rows of these.
+/// `(x1, y1)`, with a vertical gradient from `color_base` (at the base) to
+/// `color_top` (where [`BandGradient`] says). Area, baseline, stacked-area
+/// and streamgraph fills are rows of these.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Band {
@@ -158,7 +174,8 @@ pub struct Band {
     pub base: f32,
     pub color_top: Rgba,
     pub color_base: Rgba,
-    pub _pad: u32,
+    /// A [`BandGradient`] as `u32` (set it with [`Band::gradient`]).
+    pub gradient: u32,
 }
 
 impl Band {
@@ -169,8 +186,12 @@ impl Band {
             base,
             color_top,
             color_base,
-            _pad: 0,
+            gradient: BandGradient::Edge as u32,
         }
+    }
+    pub fn gradient(mut self, gradient: BandGradient) -> Self {
+        self.gradient = gradient as u32;
+        self
     }
 }
 

@@ -41,7 +41,7 @@ const SEG_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
 ];
 const POINT_ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32, 2 => Float32, 3 => Uint32, 4 => Float32];
-const BAND_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Uint32, 4 => Uint32];
+const BAND_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Uint32, 4 => Uint32, 5 => Uint32];
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Self {
@@ -60,7 +60,8 @@ impl Renderer {
             label: Some("luxel view"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                // the band fragment shader reads the viewport size
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -253,6 +254,31 @@ impl Layer {
 mod tests {
     use super::*;
 
+    /// Every pipeline must pass wgpu validation (shader/layout mismatches
+    /// only show up here, not at compile time). Skipped without a GPU.
+    #[test]
+    fn pipelines_validate_on_a_real_device() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU adapter: skipping pipeline validation");
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            eprintln!("GPU adapter without default limits: skipping pipeline validation");
+            return;
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _ = Renderer::new(&device, format, 1);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "{format:?}: {err:?}");
+        }
+    }
+
     /// The vertex attributes must cover each instance struct exactly (up to
     /// explicit padding), or the shader reads garbage.
     fn covered(attrs: &[wgpu::VertexAttribute]) -> u64 {
@@ -268,6 +294,6 @@ mod tests {
         assert_eq!(covered(&RECT_ATTRS), size_of::<Rect>() as u64);
         assert_eq!(covered(&SEG_ATTRS), size_of::<Segment>() as u64);
         assert_eq!(covered(&POINT_ATTRS), size_of::<Point>() as u64);
-        assert_eq!(covered(&BAND_ATTRS), size_of::<Band>() as u64 - 4); // trailing _pad
+        assert_eq!(covered(&BAND_ATTRS), size_of::<Band>() as u64);
     }
 }

@@ -47,7 +47,7 @@ mod tests {
 }
 
 pub mod prims;
-pub use prims::{Band, Point, Rect, Rgba, Segment, Shape};
+pub use prims::{Band, BandGradient, Point, Rect, Rgba, Segment, Shape};
 
 pub mod heatmap;
-pub use heatmap::{Heatmap, heat};
+pub use heatmap::{Heatmap, heat, heat_light};

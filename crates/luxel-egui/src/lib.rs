@@ -34,7 +34,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect as ERect, Sense, Ui};
 use egui_wgpu::wgpu;
 use luxel_core::{
     Band, Camera2D, GpuTransform, Heatmap, Point, Rect, Rgba, Segment, format_utc, heat,
-    lod_level_for, nice_step, nice_ticks,
+    heat_light, lod_level_for, nice_step, nice_ticks,
 };
 use luxel_finance::{
     AreaStyle, Bar, BarStyle, BaselineStyle, CandleStyle, HistogramSeries, HistogramStyle,
@@ -162,6 +162,9 @@ pub struct ChartStyle {
     pub volume_fraction: f32,
     /// Heatmap cells below this normalised intensity are not drawn.
     pub heatmap_threshold: f32,
+    /// Colour of a heatmap cell from its normalised intensity (0..1). The
+    /// dark theme uses [`heat`], the light theme [`heat_light`].
+    pub heatmap_colormap: fn(f32) -> Rgba,
     /// Candles per pixel before switching to a coarser LOD level.
     pub candles_per_px: f64,
     /// Empty bars kept to the right of the last bar by `scroll_to_real_time`
@@ -183,6 +186,7 @@ impl ChartStyle {
             y_smooth_secs: 0.12,
             volume_fraction: 0.2,
             heatmap_threshold: 0.12,
+            heatmap_colormap: heat,
             candles_per_px: 0.25,
             right_offset: 5.0,
             follow_new_bars: true,
@@ -194,6 +198,7 @@ impl ChartStyle {
             grid: Color32::from_gray(232),
             text: Color32::from_gray(100),
             crosshair: Color32::from_gray(150),
+            heatmap_colormap: heat_light,
             ..Self::dark()
         }
     }
@@ -219,6 +224,16 @@ struct CacheKey {
     y_window: (f64, f64),
     /// Point markers are only built when zoomed in.
     zoomed_in: bool,
+}
+
+/// A coloured price-axis label and, for price lines, its title box.
+struct AxisLabel {
+    /// The box on the price axis (its vertical extent is used even when
+    /// only a title is shown).
+    rect: ERect,
+    color: Rgba,
+    text: Option<Arc<egui::Galley>>,
+    title: Option<Arc<egui::Galley>>,
 }
 
 /// A critically damped spring (value + velocity) for smooth axis fitting.
@@ -662,6 +677,9 @@ impl<'a> Chart<'a> {
             )
                 .hash(&mut h);
             self.style.heatmap_threshold.to_bits().hash(&mut h);
+            // colours are baked into the cached cells, so a theme switch
+            // must rebuild them
+            (self.style.heatmap_colormap as usize).hash(&mut h);
         }
         if let Some(m) = self.markers {
             (std::ptr::from_ref(m) as usize, m.len(), m.revision()).hash(&mut h);
@@ -893,6 +911,10 @@ impl<'a> Chart<'a> {
             if let Some(hm) = self.heatmap {
                 let mut inst = Instances::default();
                 let xr = (window.0 as f64, window.1 as f64);
+                // the colormap is a fn pointer: sample it once into a table
+                // so the per-cell loop does an inlined lookup, not a call
+                let lut: [Rgba; 256] =
+                    std::array::from_fn(|i| (style.heatmap_colormap)(i as f32 / 255.0));
                 hm.cells(
                     level,
                     xr,
@@ -900,7 +922,7 @@ impl<'a> Chart<'a> {
                     row_step,
                     key.origin,
                     style.heatmap_threshold,
-                    heat,
+                    |t: f32| lut[(t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize],
                     &mut inst.rects,
                 );
                 layers.push((0, Arc::new(inst)));
@@ -975,12 +997,21 @@ impl<'a> Chart<'a> {
         let key = state.cache.unwrap();
         state.stats.lod_level = level;
         state.stats.rebuilt = rebuilt;
-        // marker text: only for markers on screen, and only when few enough
-        // to read (hundreds of labels would just be clutter)
+        // marker text: only when few enough markers are on screen to read
+        // (hundreds of labels would just be clutter). The overlap pass starts
+        // a little left of the screen (`labels_from`); if that lead-in holds
+        // many off-screen markers it is skipped, so the per-frame work stays
+        // bounded by a few hundred labels.
         if let Some(m) = self.markers
             && m.in_range(vis.0, vis.1).len() <= 200
         {
-            let lod = Lod::new(level, (vis.0 / slot * slot, vis.1), key.origin);
+            let lead = labels_from(vis.0, state.cam.width(), slot);
+            let start = if m.in_range(lead, vis.1).len() <= 400 {
+                lead
+            } else {
+                vis.0 / slot * slot
+            };
+            let lod = Lod::new(level, (start, vis.1), key.origin);
             markers(self.main, m, &lod, &mut Vec::new(), &mut marker_labels);
         }
 
@@ -1010,9 +1041,19 @@ impl<'a> Chart<'a> {
         let ystep = nice_step(state.cam.height(), 8);
         let dec = (-ystep.log10().floor()).clamp(0.0, 10.0) as usize;
         let y_of = |p: f64| price.min.y + (state.cam.to_px(0.0, p).1 / ppp) as f32;
+        let axis_labels = self.axis_labels(&painter, price, axis_w, dec, &font, &y_of);
         for p in nice_ticks(state.cam.y.0, state.cam.y.1, 8) {
             let y = y_of(p);
             painter.hline(price.x_range(), y, (1.0, style.grid));
+            // a tick whose text would sit under a price/last-value label is
+            // hidden (the label already says where that price is)
+            let half = font.size * 0.5 + 1.0;
+            if axis_labels
+                .iter()
+                .any(|l| l.text.is_some() && y + half > l.rect.min.y && y - half < l.rect.max.y)
+            {
+                continue;
+            }
             painter.text(
                 Pos2::new(price.max.x + 6.0, y),
                 Align2::LEFT_CENTER,
@@ -1076,62 +1117,60 @@ impl<'a> Chart<'a> {
         let to_screen_x =
             |logical: f64| price.min.x + (state.cam.to_px(logical, 0.0).0 / ppp) as f32;
         let label_font = FontId::proportional(11.0);
+        // Greedy in bar order: a label that would overlap one already placed
+        // is dropped. The pass starts a little left of the screen at a
+        // position aligned to a coarse grid (see `labels_from`), so which
+        // labels win does not flicker while panning.
+        let mut placed: Vec<ERect> = Vec::with_capacity(marker_labels.len());
+        // text at the pane's edges is clipped, never drawn over the axes
+        let pane_painter = painter.with_clip_rect(price);
         for l in &marker_labels {
             let pos = Pos2::new(to_screen_x(l.x), y_of(l.price) - l.offset_px / ppp as f32);
-            if price.contains(pos) {
-                let anchor = if l.above {
-                    Align2::CENTER_BOTTOM
-                } else {
-                    Align2::CENTER_TOP
-                };
-                painter.text(pos, anchor, l.text, label_font.clone(), to_color32(l.color));
+            let anchor = if l.above {
+                Align2::CENTER_BOTTOM
+            } else {
+                Align2::CENTER_TOP
+            };
+            // the overlap test uses an estimated size (no text layout for
+            // labels that end up dropped or off screen)
+            let size = egui::vec2(
+                l.text.chars().count() as f32 * label_font.size * 0.6,
+                label_font.size * 1.25,
+            );
+            let r = anchor.anchor_size(pos, size).expand(1.0);
+            if placed.iter().rev().any(|q| q.intersects(r)) {
+                continue;
+            }
+            placed.push(r);
+            if price.intersects(r) {
+                pane_painter.text(pos, anchor, l.text, label_font.clone(), to_color32(l.color));
             }
         }
-        // axis labels (price lines + last value), stacked so they never overlap;
-        // prices keep at least 2 decimals even when ticks are whole numbers
-        let label_dec = (dec + 1).max(2);
-        let mut labels: Vec<(f32, Rgba, String)> = Vec::new();
-        for pl in &self.price_lines {
-            let y = y_of(pl.price);
-            let inside = (price.min.y..=price.max.y).contains(&y);
-            if !pl.title.is_empty() && inside {
-                painter.text(
-                    Pos2::new(price.min.x + 6.0, y - 2.0),
-                    Align2::LEFT_BOTTOM,
-                    &pl.title,
-                    label_font.clone(),
-                    to_color32(pl.color),
+        // axis labels (price lines + last value) and price-line titles, which
+        // sit in the pane next to their axis label like lightweight-charts'
+        for l in axis_labels {
+            let fill = to_color32(l.color);
+            if let Some(title) = l.title {
+                let w = title.size().x + 10.0;
+                let r = ERect::from_min_max(
+                    Pos2::new(price.max.x - w, l.rect.min.y),
+                    Pos2::new(price.max.x, l.rect.max.y),
+                );
+                painter.rect_filled(r, 2.0, fill);
+                painter.galley(
+                    Pos2::new(r.min.x + 5.0, r.min.y + 2.0),
+                    title,
+                    style.label_text,
                 );
             }
-            if pl.axis_label && inside {
-                labels.push((y, pl.color, self.fmt_price(pl.price, label_dec)));
+            if let Some(text) = l.text {
+                painter.rect_filled(l.rect, 2.0, fill);
+                painter.galley(
+                    Pos2::new(l.rect.min.x + 5.0, l.rect.min.y + 2.0),
+                    text,
+                    style.label_text,
+                );
             }
-        }
-        if self.last_value
-            && let Some((v, c)) = self.last_point()
-        {
-            let y = y_of(v);
-            if (price.min.y..=price.max.y).contains(&y) {
-                labels.push((y, c, self.fmt_price(v, label_dec)));
-            }
-        }
-        labels.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut next_free = f32::NEG_INFINITY;
-        for (y, color, text) in labels {
-            let galley = painter.layout_no_wrap(text, font.clone(), style.label_text);
-            let h = galley.size().y + 4.0;
-            let top = (y - h / 2.0).max(next_free);
-            next_free = top + h + 1.0;
-            let r = ERect::from_min_size(
-                Pos2::new(price.max.x + 1.0, top),
-                egui::vec2(axis_w - 2.0, h),
-            );
-            painter.rect_filled(r, 2.0, to_color32(color));
-            painter.galley(
-                Pos2::new(r.min.x + 5.0, r.min.y + 2.0),
-                galley,
-                style.label_text,
-            );
         }
 
         // --- crosshair, OHLC readout, events ---
@@ -1190,6 +1229,59 @@ impl<'a> Chart<'a> {
         }
     }
 
+    /// Price-axis labels (price lines and the last value) laid out top to
+    /// bottom and stacked so they never overlap. Prices keep at least 2
+    /// decimals even when ticks are whole numbers.
+    fn axis_labels(
+        &self,
+        painter: &egui::Painter,
+        price: ERect,
+        axis_w: f32,
+        dec: usize,
+        font: &FontId,
+        y_of: &dyn Fn(f64) -> f32,
+    ) -> Vec<AxisLabel> {
+        let label_dec = (dec + 1).max(2);
+        let inside = |y: f32| (price.min.y..=price.max.y).contains(&y);
+        let mut raw: Vec<(f32, Rgba, Option<String>, Option<String>)> = Vec::new();
+        for pl in &self.price_lines {
+            let y = y_of(pl.price);
+            let title = (!pl.title.is_empty()).then(|| pl.title.clone());
+            if inside(y) && (pl.axis_label || title.is_some()) {
+                let text = pl.axis_label.then(|| self.fmt_price(pl.price, label_dec));
+                raw.push((y, pl.color, text, title));
+            }
+        }
+        if self.last_value
+            && let Some((v, c)) = self.last_point()
+        {
+            let y = y_of(v);
+            if inside(y) {
+                raw.push((y, c, Some(self.fmt_price(v, label_dec)), None));
+            }
+        }
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let h = font.size + 6.0;
+        let mut next_free = f32::NEG_INFINITY;
+        raw.into_iter()
+            .map(|(y, color, text, title)| {
+                let top = (y - h / 2.0).max(next_free);
+                next_free = top + h + 1.0;
+                let lay =
+                    |t: String| painter.layout_no_wrap(t, font.clone(), self.style.label_text);
+                AxisLabel {
+                    rect: ERect::from_min_size(
+                        Pos2::new(price.max.x + 1.0, top),
+                        egui::vec2(axis_w - 2.0, h),
+                    ),
+                    color,
+                    text: text.map(lay),
+                    title: title.map(lay),
+                }
+            })
+            .collect()
+    }
+
     /// The candle style of the main series (for volume colours).
     fn candle_style(&self) -> CandleStyle {
         match self.main_draw.as_ref() {
@@ -1234,6 +1326,18 @@ impl<'a> Chart<'a> {
     }
 }
 
+/// Where the marker-label overlap pass starts: a quarter screen or more to
+/// the left of the first visible bar, on a power-of-two grid (a multiple of
+/// `slot`). The grid comes from the camera width in bars, which a pure pan
+/// does not change, so the start only moves in coarse steps while panning
+/// and the labels that win the overlap test stay the same.
+fn labels_from(first: usize, width_bars: f64, slot: usize) -> usize {
+    let grid = ((width_bars / 4.0).max(1.0) as usize)
+        .next_power_of_two()
+        .max(slot);
+    first.saturating_sub(grid) / grid * grid
+}
+
 fn to_color32(c: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), c.a())
 }
@@ -1259,7 +1363,28 @@ fn now_ms() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChartState, ERect, Geometry, Pos2, Spring};
+    use super::{ChartState, ERect, Geometry, Pos2, Spring, labels_from};
+
+    #[test]
+    fn marker_label_pass_start_is_stable_while_panning() {
+        // panning by less than a grid step keeps the same start, and the
+        // start is always a multiple of the slot, left of the view
+        let slot = 8;
+        assert_eq!(
+            labels_from(10_000, 4_000.0, slot),
+            labels_from(10_100, 4_000.0, slot)
+        );
+        // the grid depends on the camera width only, so fractional widths
+        // near a power-of-two boundary do not flip it while panning
+        for first in 1_000..1_200 {
+            let s = labels_from(first, 130.5, 1);
+            assert_eq!(s % 32, 0, "grid stays 32 at width 130.5");
+        }
+        for (first, w) in [(0, 50.0), (5, 900.0), (123_457, 6_544.3)] {
+            let s = labels_from(first, w, slot);
+            assert!(s <= first && s.is_multiple_of(slot), "{first} {w} -> {s}");
+        }
+    }
 
     #[test]
     fn logical_coordinates_match_lightweight_charts() {

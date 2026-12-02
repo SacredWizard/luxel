@@ -101,11 +101,14 @@ impl Default for LineStyle {
     }
 }
 
-/// A line with a gradient fill down to the bottom of the pane.
+/// A line with a gradient fill down to the bottom of the pane. As in
+/// lightweight-charts, the gradient spans the pane (top colour at the top
+/// edge, bottom colour at the bottom edge), so the fill's shade depends
+/// only on height and the fill has no column streaks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaStyle {
     pub line: LineStyle,
-    /// Fill colour at the line.
+    /// Fill colour at the top of the pane.
     pub top: Rgba,
     /// Fill colour at the bottom of the pane.
     pub bottom: Rgba,
@@ -133,10 +136,10 @@ impl Default for AreaStyle {
 pub struct BaselineStyle {
     pub base_value: f64,
     pub top_line: Rgba,
-    /// Fill at the line (above the base) and at the base.
+    /// Fill above the base: colour at the top of the pane, and at the base.
     pub top_fill: [Rgba; 2],
     pub bottom_line: Rgba,
-    /// Fill at the base and at the line (below the base).
+    /// Fill below the base: colour at the base, and at the bottom of the pane.
     pub bottom_fill: [Rgba; 2],
     pub width_px: f32,
     pub dash: LineDash,

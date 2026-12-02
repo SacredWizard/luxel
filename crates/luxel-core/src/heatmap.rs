@@ -194,8 +194,38 @@ impl Heatmap {
     }
 }
 
-/// "Heat" colour ramp for `t` in 0..1: transparent navy → blue → cyan →
-/// yellow → white. Alpha rises with intensity so the chart shows through.
+/// Colour of a 0..1 intensity, piecewise linear between `stops`
+/// (ascending `t`, sRGB bytes), with alpha from `alpha.0` (t = 0) rising
+/// with `sqrt(t)` to `alpha.1` (t = 1).
+fn ramp(t: f32, stops: &[(f32, [f32; 3])], alpha: (f32, f32)) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let last = stops.len() - 1;
+    let i = stops.iter().position(|s| s.0 >= t).unwrap_or(last).max(1);
+    let (a, b) = (stops[i - 1], stops[i]);
+    let f = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+    let c = |j: usize| (a.1[j] + (b.1[j] - a.1[j]) * f).round() as u8;
+    let al = alpha.0 + (alpha.1 - alpha.0) * t.sqrt();
+    Rgba::rgba(c(0), c(1), c(2), al.round() as u8)
+}
+
+/// Heatmap ramp for **light** backgrounds: one hue, pale blue → deep navy,
+/// so more liquidity reads as darker ink (`#cde2fb` → `#6da7ec` → `#256abf`
+/// → `#0d366b`). Faint cells stay mostly transparent
+/// so the series on top remain readable; use [`heat`] on dark backgrounds.
+pub fn heat_light(t: f32) -> Rgba {
+    const STOPS: [(f32, [f32; 3]); 4] = [
+        (0.0, [205.0, 226.0, 251.0]),  // #cde2fb
+        (0.35, [109.0, 167.0, 236.0]), // #6da7ec
+        (0.7, [37.0, 106.0, 191.0]),   // #256abf
+        (1.0, [13.0, 54.0, 107.0]),    // #0d366b
+    ];
+    ramp(t, &STOPS, (35.0, 235.0))
+}
+
+/// "Heat" colour ramp for **dark** backgrounds, `t` in 0..1: transparent
+/// navy → blue → cyan → yellow → white, so the strongest levels glow.
+/// Alpha rises with intensity so the chart shows through. On a light
+/// background the top of this ramp fades into the page; use [`heat_light`].
 pub fn heat(t: f32) -> Rgba {
     let t = t.clamp(0.0, 1.0);
     const STOPS: [(f32, [f32; 3]); 5] = [
@@ -205,16 +235,30 @@ pub fn heat(t: f32) -> Rgba {
         (0.75, [250.0, 220.0, 40.0]),
         (1.0, [255.0, 255.0, 255.0]),
     ];
-    let i = STOPS.iter().position(|s| s.0 >= t).unwrap_or(4).max(1);
-    let (a, b) = (STOPS[i - 1], STOPS[i]);
-    let f = (t - a.0) / (b.0 - a.0);
-    let c = |j: usize| (a.1[j] + (b.1[j] - a.1[j]) * f) as u8;
-    Rgba::rgba(c(0), c(1), c(2), (60.0 + 195.0 * t.sqrt()) as u8)
+    ramp(t, &STOPS, (60.0, 255.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_ramp_gets_darker_and_more_opaque() {
+        // on a light page more liquidity must read as more ink: luminance
+        // falls and alpha rises monotonically, ending far from white
+        let lum = |c: Rgba| 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+        let mut prev = heat_light(0.0);
+        for i in 1..=20 {
+            let c = heat_light(i as f32 / 20.0);
+            assert!(lum(c) <= lum(prev) + 0.5, "luminance falls at t = {i}/20");
+            assert!(c.a() >= prev.a(), "alpha rises at t = {i}/20");
+            prev = c;
+        }
+        assert!(lum(heat_light(1.0)) < 60.0, "strongest cell is dark");
+        assert_eq!(heat_light(2.0), heat_light(1.0), "clamped");
+        // the dark ramp keeps its glow: brightest at the top
+        assert!(lum(heat(1.0)) > 240.0);
+    }
 
     /// Reference: max over a global bucket computed directly from base data.
     fn bucket_max(base: &[Vec<f32>], x0: usize, k: usize, j: usize, r: usize) -> f32 {

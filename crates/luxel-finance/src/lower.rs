@@ -4,7 +4,7 @@
 //! origin, price mapping) and appends instances to caller-owned buffers, so a
 //! renderer can build each series' instances once and keep them on the GPU.
 
-use luxel_core::{Band, Point, Rect, Segment, Shape};
+use luxel_core::{Band, BandGradient, Point, Rect, Segment, Shape};
 
 use crate::style::{
     AreaStyle, BarStyle, BaselineStyle, CandleStyle, HistogramStyle, LineLod, LineStyle, LineType,
@@ -265,7 +265,11 @@ pub fn area(
     let pts = points(series, LineLod::Last, ctx);
     let floor = (ctx.floor - ctx.origin.1) as f32;
     for run in runs(&pts, style.line.line_type, ctx) {
+        let first = bands.len();
         luxel_core::prims::area(&run, floor, style.top, style.bottom, bands);
+        for b in &mut bands[first..] {
+            *b = b.gradient(BandGradient::Viewport);
+        }
     }
     line(series, &style.line, ctx, zoomed_in, segs, dots);
 }
@@ -323,13 +327,10 @@ pub fn baseline(
                         [style.bottom_fill[1], style.bottom_fill[0]],
                     )
                 };
-                bands.push(Band::new(
-                    [p[0], q[0]],
-                    [p[1], q[1]],
-                    base,
-                    fill[0],
-                    fill[1],
-                ));
+                bands.push(
+                    Band::new([p[0], q[0]], [p[1], q[1]], base, fill[0], fill[1])
+                        .gradient(BandGradient::Viewport),
+                );
                 let mut s = Segment::new(p, q, line_c, style.width_px);
                 s.dash_px = dash;
                 segs.push(s);

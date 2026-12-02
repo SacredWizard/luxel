@@ -49,7 +49,7 @@ struct VOut {
     @location(2) extra: vec2<f32>,
     // band only: (x0, x1, top0, top1) in pixels
     @location(3) band: vec4<f32>,
-    // band only: (base_px, pixel x, pixel y, 0)
+    // band only: (base_px, pixel x, pixel y, gradient mode)
     @location(4) band2: vec4<f32>,
     // band only: colour at the base (location 0 holds the top colour)
     @location(5) color2: vec4<f32>,
@@ -184,6 +184,7 @@ fn vs_band(
     @location(2) base: f32,
     @location(3) color_top: u32,
     @location(4) color_base: u32,
+    @location(5) gradient: u32,
 ) -> VOut {
     let k = corner(vi);
     let x = mix(xs.x, xs.y, k.x);
@@ -197,10 +198,10 @@ fn vs_band(
     o.color2 = unpack(color_base);
     o.uv = vec2(0.0);
     o.extra = vec2(0.0);
-    // the gradient is evaluated per pixel against the sloped top edge, so
-    // it has no seam along the quad's diagonal
+    // the gradient is evaluated per pixel (against the sloped top edge, or
+    // the viewport edge), so it has no seam along the quad's diagonal
     o.band = vec4(p0.x, p1.x, p0.y, p1.y);
-    o.band2 = vec4(to_px(vec2(x, base)).y, px.x, px.y, 0.0);
+    o.band2 = vec4(to_px(vec2(x, base)).y, px.x, px.y, f32(gradient));
     return o;
 }
 
@@ -209,8 +210,18 @@ fn fs_band(i: VOut) -> @location(0) vec4<f32> {
     let span = i.band.y - i.band.x;
     let f = select(0.0, clamp((i.band2.y - i.band.x) / span, 0.0, 1.0), abs(span) > 1e-6);
     let top = mix(i.band.z, i.band.w, f);
-    let h = top - i.band2.x;
-    let t = select(1.0, clamp((i.band2.z - i.band2.x) / h, 0.0, 1.0), abs(h) > 1e-6);
+    var base = i.band2.x;
+    var end = top;
+    if (i.band2.w > 0.5) {
+        // viewport mode: base clamped into the viewport, colour_top at the
+        // viewport edge on the band's side, so the shade depends only on y
+        let h_vp = view.viewport_px.y;
+        let up = top >= base;
+        base = clamp(base, 0.0, h_vp);
+        end = select(0.0, h_vp, up);
+    }
+    let h = end - base;
+    let t = select(1.0, clamp((i.band2.z - base) / h, 0.0, 1.0), abs(h) > 1e-6);
     return mix(i.color2, i.color, t);
 }
 

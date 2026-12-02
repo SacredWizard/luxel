@@ -40,6 +40,9 @@ struct App {
     sma50: LineSeries,
     ema200: LineSeries,
     closes: LineSeries,
+    /// Baseline series base: the average close of the last 5,000 bars, so the
+    /// recent price swings back and forth across it.
+    baseline_base: f64,
     trades: Markers,
     book: Heatmap,
     chart: ChartState,
@@ -112,6 +115,7 @@ impl App {
             sma50: LineSeries::default(),
             ema200: LineSeries::default(),
             closes: LineSeries::default(),
+            baseline_base: 0.0,
             trades: Markers::default(),
             book: Heatmap::new(1, 0, 0.0, 1.0),
             chart: ChartState::default(),
@@ -185,6 +189,9 @@ impl App {
         self.series = OhlcSeries::new(bars);
         self.load_ms = now_ms() - t; // OHLC pyramid build (comparable to setData)
         self.closes = self.series.closes();
+        let bars = self.series.bars();
+        let tail = &bars[bars.len().saturating_sub(5_000)..];
+        self.baseline_base = tail.iter().map(|b| b.close).sum::<f64>() / tail.len().max(1) as f64;
         self.chart.show_last(n, 300);
         self.chart.data_changed();
     }
@@ -326,14 +333,10 @@ impl eframe::App for App {
                     Kind::Bars => Some(Series::Bars(&self.series, BarStyle::default())),
                     Kind::Line => Some(Series::Line(&self.closes, LineStyle::new(blue))),
                     Kind::Area => Some(Series::Area(&self.closes, AreaStyle::new(blue))),
-                    Kind::Baseline => {
-                        let base = self
-                            .series
-                            .bars()
-                            .get(self.series.len().saturating_sub(300))
-                            .map_or(100.0, |b| b.close);
-                        Some(Series::Baseline(&self.closes, BaselineStyle::new(base)))
-                    }
+                    Kind::Baseline => Some(Series::Baseline(
+                        &self.closes,
+                        BaselineStyle::new(self.baseline_base),
+                    )),
                 };
                 let mut chart = Chart::new("main", &self.series)
                     .main(main)

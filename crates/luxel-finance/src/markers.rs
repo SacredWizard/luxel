@@ -180,7 +180,8 @@ pub struct PriceLine {
     pub color: Rgba,
     pub width_px: f32,
     pub dash: LineDash,
-    /// Text drawn on the line (left side).
+    /// Text shown in a box at the right edge of the pane, next to the
+    /// price-axis label (lightweight-charts' price-line title).
     pub title: String,
     /// Show the price in a coloured box on the price axis.
     pub axis_label: bool,
