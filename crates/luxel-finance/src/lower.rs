@@ -68,6 +68,16 @@ impl Lod {
         let m = self.map.map(price);
         m.is_finite().then_some((m - self.origin.1) as f32)
     }
+    /// GPU y of a fill/column base. A base the mapping can't represent
+    /// (e.g. 0 on a log scale) falls back to `floor`, below the pane.
+    #[inline]
+    pub fn base_y(&self, price: f64) -> Option<f32> {
+        self.y(price).or_else(|| {
+            self.floor
+                .is_finite()
+                .then_some((self.floor - self.origin.1) as f32)
+        })
+    }
     /// Bar position (fractional index) -> `f32` GPU x.
     #[inline]
     pub fn x(&self, index: f64) -> f32 {
@@ -285,7 +295,7 @@ pub fn baseline(
     segs: &mut Vec<Segment>,
     dots: &mut Vec<Point>,
 ) {
-    let Some(base) = ctx.y(style.base_value) else {
+    let Some(base) = ctx.base_y(style.base_value) else {
         return;
     };
     let pts = points(series, LineLod::Last, ctx);
@@ -346,7 +356,7 @@ pub fn histogram(series: &HistogramSeries, style: &HistogramStyle, ctx: &Lod, ou
     let p = series.pyramid();
     let (k, slot) = level_slot(ctx.level, p.max_level());
     let (first, items) = p.visible(k, ctx.window.0, ctx.window.1);
-    let Some(base) = ctx.y(style.base) else {
+    let Some(base) = ctx.base_y(style.base) else {
         return;
     };
     let half = (slot * style.width as f64 * 0.5) as f32;
@@ -443,6 +453,38 @@ pub fn marker_radius(shape: Shape, size: f32) -> f32 {
         _ => 5.0,
     };
     base * size.max(0.1)
+}
+
+#[cfg(test)]
+mod log_base_tests {
+    use super::*;
+    use crate::{HistogramSeries, LineSeries};
+
+    #[test]
+    fn zero_bases_fall_back_to_the_floor_on_log_scales() {
+        let ctx = Lod {
+            map: PriceMap::Log,
+            floor: 0.0,
+            ..Lod::new(0, (0, 3), (0.0, 1.0))
+        };
+        let mut rects = Vec::new();
+        let h = HistogramSeries::new(&[1.0, 10.0, 100.0]);
+        histogram(&h, &HistogramStyle::default(), &ctx, &mut rects);
+        assert_eq!(rects.len(), 3, "columns drawn from the floor");
+        assert!(rects.iter().all(|r| r.min[1] == -1.0));
+        let (mut bands, mut segs) = (Vec::new(), Vec::new());
+        let l = LineSeries::new(&[1.0, 2.0, 3.0]);
+        baseline(
+            &l,
+            &BaselineStyle::new(0.0),
+            &ctx,
+            false,
+            &mut bands,
+            &mut segs,
+            &mut Vec::new(),
+        );
+        assert!(!segs.is_empty() && !bands.is_empty());
+    }
 }
 
 #[cfg(test)]

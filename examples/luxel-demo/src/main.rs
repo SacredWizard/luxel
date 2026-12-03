@@ -10,15 +10,18 @@
 //! * `book`: start with the order-book heatmap on
 //! * `view=all`: start fully zoomed out
 //! * `kind=candles|bars|line|area|baseline`, `theme=light|dark`: starting view
+//! * `scale=log|pct|idx`: price-scale mode; `panes=1`: MACD and RSI panes
 //! * `last=N`: show the last N bars; `toolbar=0`: hide the controls (screenshots)
 //! * `shot=path.ppm` (native only): save a screenshot after a few frames and exit
 
 use eframe::egui;
 use luxel_core::{Heatmap, Rgba, Shape};
-use luxel_egui::{Chart, ChartState, ChartStyle, Series};
+use luxel_egui::{
+    Chart, ChartState, ChartStyle, PriceScaleId, PriceScaleMode, PriceScaleOptions, Series,
+};
 use luxel_finance::{
-    AreaStyle, BarStyle, BaselineStyle, LineSeries, LineStyle, Marker, MarkerPosition, Markers,
-    OhlcSeries, PriceLine, ema, random_walk, sma, synthetic_book,
+    AreaStyle, BarStyle, BaselineStyle, HistogramSeries, LineSeries, LineStyle, Marker,
+    MarkerPosition, Markers, OhlcSeries, PriceLine, ema, random_walk, sma, synthetic_book,
 };
 
 /// How the main series is drawn (the lightweight-charts series types).
@@ -43,6 +46,10 @@ struct App {
     /// Baseline series base: the average close of the last 5,000 bars, so the
     /// recent price swings back and forth across it.
     baseline_base: f64,
+    macd: HistogramSeries,
+    macd_line: LineSeries,
+    macd_signal: LineSeries,
+    rsi: LineSeries,
     trades: Markers,
     book: Heatmap,
     chart: ChartState,
@@ -52,6 +59,8 @@ struct App {
     show_trades: bool,
     show_volume: bool,
     show_book: bool,
+    show_panes: bool,
+    mode: PriceScaleMode,
     frames: u64,
     ui_ms: f64,
     bench: Option<Bench>,
@@ -116,6 +125,10 @@ impl App {
             ema200: LineSeries::default(),
             closes: LineSeries::default(),
             baseline_base: 0.0,
+            macd: HistogramSeries::default(),
+            macd_line: LineSeries::default(),
+            macd_signal: LineSeries::default(),
+            rsi: LineSeries::default(),
             trades: Markers::default(),
             book: Heatmap::new(1, 0, 0.0, 1.0),
             chart: ChartState::default(),
@@ -125,6 +138,13 @@ impl App {
             show_trades: true,
             show_volume: true,
             show_book: option("book").is_some() || option("bench").is_some(),
+            show_panes: option("panes").is_some(),
+            mode: match option("scale").as_deref() {
+                Some("log") => PriceScaleMode::Logarithmic,
+                Some("pct") => PriceScaleMode::Percentage,
+                Some("idx") => PriceScaleMode::IndexedTo100,
+                _ => PriceScaleMode::Normal,
+            },
             frames: 0,
             ui_ms: 0.0,
             bench: option("bench").map(|_| Bench::new()),
@@ -192,8 +212,34 @@ impl App {
         let bars = self.series.bars();
         let tail = &bars[bars.len().saturating_sub(5_000)..];
         self.baseline_base = tail.iter().map(|b| b.close).sum::<f64>() / tail.len().max(1) as f64;
+        // indicator panes are built on first use (they cost memory)
+        self.macd = HistogramSeries::default();
+        self.macd_line = LineSeries::default();
+        self.macd_signal = LineSeries::default();
+        self.rsi = LineSeries::default();
         self.chart.show_last(n, 300);
         self.chart.data_changed();
+    }
+
+    /// MACD (12, 26, 9) and RSI (14) for the indicator panes.
+    fn build_indicators(&mut self) {
+        if self.rsi.len() == self.series.len() {
+            return;
+        }
+        let bars = self.series.bars();
+        let (e12, e26) = (ema(bars, 12), ema(bars, 26));
+        let macd: Vec<f64> = e12.iter().zip(&e26).map(|(a, b)| a - b).collect();
+        let signal = ema_of(&macd, 9);
+        let hist: Vec<f64> = macd.iter().zip(&signal).map(|(m, s)| m - s).collect();
+        let (up, down) = (Rgba::rgb(38, 166, 154), Rgba::rgb(239, 83, 80));
+        let colors = hist
+            .iter()
+            .map(|h| Some(if *h >= 0.0 { up } else { down }.with_alpha(170)))
+            .collect();
+        self.macd = HistogramSeries::with_colors(&hist, colors);
+        self.macd_line = LineSeries::new(&macd);
+        self.macd_signal = LineSeries::new(&signal);
+        self.rsi = LineSeries::new(&rsi(bars, 14));
     }
 
     fn drive_bench(&mut self, ctx: &egui::Context) {
@@ -297,6 +343,19 @@ impl eframe::App for App {
                     ui.checkbox(&mut self.show_trades, "Trades");
                     ui.checkbox(&mut self.show_volume, "Volume");
                     ui.checkbox(&mut self.show_book, "Order book (last 20K bars)");
+                    ui.checkbox(&mut self.show_panes, "MACD / RSI panes");
+                    egui::ComboBox::from_id_salt("scale-mode")
+                        .selected_text(mode_label(self.mode))
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                PriceScaleMode::Normal,
+                                PriceScaleMode::Logarithmic,
+                                PriceScaleMode::Percentage,
+                                PriceScaleMode::IndexedTo100,
+                            ] {
+                                ui.selectable_value(&mut self.mode, m, mode_label(m));
+                            }
+                        });
                     ui.checkbox(&mut self.light, "Light");
                     ui.separator();
                     let s = self.chart.stats;
@@ -310,6 +369,9 @@ impl eframe::App for App {
                     ));
                 });
             });
+        }
+        if self.show_panes {
+            self.build_indicators();
         }
         let bg = if self.light {
             egui::Color32::from_rgb(252, 252, 251)
@@ -341,7 +403,12 @@ impl eframe::App for App {
                 let mut chart = Chart::new("main", &self.series)
                     .main(main)
                     .volume(self.show_volume)
-                    .style(style);
+                    .style(style)
+                    .price_scale(
+                        0,
+                        PriceScaleId::Right,
+                        PriceScaleOptions::default().mode(self.mode),
+                    );
                 if self.show_book {
                     chart = chart.heatmap(&self.book);
                 }
@@ -366,6 +433,23 @@ impl eframe::App for App {
                 {
                     chart = chart
                         .price_line(PriceLine::new(b.close, Rgba::rgb(255, 152, 0)).title("entry"));
+                }
+                if self.show_panes {
+                    // pane 1: MACD histogram + lines; pane 2: RSI on a left scale
+                    chart = chart
+                        .pane(1)
+                        .histogram(&self.macd, Default::default())
+                        .line(&self.macd_line, LineStyle::new(blue).width(1.5))
+                        .line(
+                            &self.macd_signal,
+                            LineStyle::new(Rgba::rgb(255, 152, 0)).width(1.5),
+                        )
+                        .pane(2)
+                        .scale(PriceScaleId::Left)
+                        .line(
+                            &self.rsi,
+                            LineStyle::new(Rgba::rgb(171, 71, 188)).width(1.5),
+                        );
                 }
                 chart.show(ui, &mut self.chart);
             });
@@ -485,4 +569,56 @@ fn main() {
             .await
             .expect("start");
     });
+}
+
+fn mode_label(m: PriceScaleMode) -> &'static str {
+    match m {
+        PriceScaleMode::Normal => "Normal scale",
+        PriceScaleMode::Logarithmic => "Log scale",
+        PriceScaleMode::Percentage => "% scale",
+        PriceScaleMode::IndexedTo100 => "Indexed to 100",
+    }
+}
+
+/// Exponential moving average of a value series (NaN until the first value).
+fn ema_of(values: &[f64], period: usize) -> Vec<f64> {
+    let k = 2.0 / (period as f64 + 1.0);
+    let mut prev = f64::NAN;
+    values
+        .iter()
+        .map(|v| {
+            prev = if prev.is_nan() {
+                *v
+            } else {
+                prev + k * (v - prev)
+            };
+            prev
+        })
+        .collect()
+}
+
+/// Wilder's relative strength index of the closes.
+fn rsi(bars: &[luxel_finance::Bar], period: usize) -> Vec<f64> {
+    let mut out = vec![f64::NAN; bars.len()];
+    let (mut gain, mut loss) = (0.0, 0.0);
+    for i in 1..bars.len() {
+        let d = bars[i].close - bars[i - 1].close;
+        let (g, l) = (d.max(0.0), (-d).max(0.0));
+        if i <= period {
+            gain += g / period as f64;
+            loss += l / period as f64;
+            if i < period {
+                continue;
+            }
+        } else {
+            gain = (gain * (period - 1) as f64 + g) / period as f64;
+            loss = (loss * (period - 1) as f64 + l) / period as f64;
+        }
+        out[i] = if loss == 0.0 {
+            100.0
+        } else {
+            100.0 - 100.0 / (1.0 + gain / loss)
+        };
+    }
+    out
 }

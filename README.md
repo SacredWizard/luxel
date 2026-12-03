@@ -165,10 +165,10 @@ idiomatic Rust, at millions of bars:
 | Click / crosshair-move / visible-range-change events | `ChartResponse::{clicked, hovered, visible_range_changed}` (hit = main-series bar + price) | ✅ |
 | Custom price and time formatters | `Chart::{price_formatter, time_formatter}` | ✅ |
 | Light / dark themes | `ChartStyle::{light, dark}` | ✅ |
-| Log, percentage and indexed-to-100 price scales | `PriceMap::Log` exists in lowering; widget support next | 🔜 |
-| Multiple panes, left/right/overlay price scales | volume pane only so far | 🔜 |
+| Normal, logarithmic, percentage and indexed-to-100 price scales | `PriceScaleMode`, per scale via `Chart::price_scale` | ✅ |
+| Multiple panes, left/right/overlay price scales, scale margins | `Chart::{pane, scale, price_scale, pane_stretch}`; drag the separators to resize | ✅ |
 | Time-based ranges and coordinates (`setVisibleRange`, `timeToCoordinate`) | bar-index API today; `OhlcSeries::index_of_time` converts | 🔜 |
-| Curved lines, series title/visibility, per-series last value, scale margins, crosshair modes | | 🔜 |
+| Curved lines, series title/visibility, per-series last value, crosshair modes, inverted scales, price-axis drag to scale | | 🔜 |
 | Time zones, watermark, screenshot API, plugins | | 🔜 |
 | Millions of bars, order-book heatmap, native desktop | ✅ (beyond lightweight-charts) | ✅ |
 
@@ -184,7 +184,7 @@ it, and loads it from a CDN solely for the benchmark page.
 | [`luxel-core`](crates/luxel-core) | `Pyramid<T: Aggregate>` (generic LOD tree), `Heatmap` (column LOD by max), d3-style scales (linear, log, time, band), nice ticks, `Camera2D`, GPU primitive types | `bytemuck` |
 | [`luxel-gpu`](crates/luxel-gpu) | wgpu renderer: `Renderer` (pipelines) + `Layer` (instance buffers + view) | `wgpu` |
 | [`luxel-finance`](crates/luxel-finance) | Series types (candlestick, OHLC bar, line, area, baseline, histogram) with styles, markers, price lines, volume, SMA/EMA, streaming `push`/`update_last` with revision tracking | core |
-| [`luxel-egui`](crates/luxel-egui) | Ready-made egui chart widget: any mix of series, markers, price lines, last-value line, order-book heatmap, volume pane, smooth price axis, crosshair, hover/click events, time-scale helpers, light/dark styles | `egui`, `egui-wgpu` |
+| [`luxel-egui`](crates/luxel-egui) | Ready-made egui chart widget: any mix of series in stacked panes with left/right/overlay price scales (normal, log, percentage, indexed), markers, price lines, last-value line, order-book heatmap, volume pane, smooth price axes, crosshair, hover/click events, time-scale helpers, light/dark styles | `egui`, `egui-wgpu` |
 | [`luxel-demo`](examples/luxel-demo) | egui app (native + browser): every series type, trades as markers, 100K / 1M / 10M bars, heatmap, scripted benchmark mode | eframe |
 
 `luxel-core` has no GPU or GUI dependency. `luxel-gpu` depends only on
@@ -236,6 +236,10 @@ let resp = Chart::new("btc", &series)                     // candlesticks (or .b
     .price_line(PriceLine::new(entry, Rgba::rgb(255, 152, 0)).title("entry"))
     .heatmap(&order_book)                                   // optional liquidity layer
     .volume(true)
+    .price_scale(0, PriceScaleId::Right,                    // log / % / indexed scales
+        PriceScaleOptions::default().mode(PriceScaleMode::Logarithmic))
+    .pane(1).histogram(&macd, HistogramStyle::default())    // indicator pane below
+    .pane(2).scale(PriceScaleId::Left).line(&rsi, LineStyle::default())
     .style(ChartStyle::light())
     .show(ui, &mut self.chart_state);
 
@@ -332,8 +336,9 @@ order-book heatmaps); everything it needs lives in the general engine.
 - [x] Series types: candlestick, OHLC bar, line, area, baseline, histogram
 - [x] Series markers, price lines, last-value line
 - [x] Volume pane
-- [ ] Log / percentage / indexed price scales in the widget
-- [ ] Multiple synced panes, price-axis drag to scale
+- [x] Log / percentage / indexed price scales in the widget
+- [x] Multiple synced panes with left/right/overlay price scales
+- [ ] Price-axis drag to scale, inverted scales
 - [ ] More indicators (RSI, MACD, Bollinger, VWAP), incremental on `push`
 - [ ] Drawing tools (trendline, fib, rectangle) anchored in data space
 - [ ] Footprint / volume profile / order-flow from tick data
