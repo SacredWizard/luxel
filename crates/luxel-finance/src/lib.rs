@@ -10,15 +10,19 @@
 //! Series are addressed by **bar index** (x = index), so session gaps never
 //! show as empty space; all series drawn together share that index space.
 
+mod curve;
 mod lower;
 mod markers;
 mod style;
 
 pub use lower::{
-    Lod, PriceMap, area, avg_volume, baseline, candles, histogram, hline, line, marker_radius,
-    ohlc_bars, volume,
+    Lod, MAX_CURVE_STEPS, PriceMap, area, avg_volume, baseline, candles, curve_steps_for,
+    histogram, hline, line, marker_radius, ohlc_bars, volume,
 };
-pub use markers::{Marker, MarkerLabel, MarkerPosition, Markers, PriceLine, markers, price_lines};
+pub use markers::{
+    LastValue, Marker, MarkerLabel, MarkerPosition, Markers, PriceLine, PriceLineSource, markers,
+    price_lines,
+};
 pub use style::{
     AreaStyle, BarStyle, BaselineStyle, CandleStyle, HistogramStyle, LineDash, LineLod, LineStyle,
     LineType,

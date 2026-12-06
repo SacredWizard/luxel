@@ -36,6 +36,20 @@ pub enum LineType {
     Simple,
     /// Horizontal then vertical (step chart).
     WithSteps,
+    /// A smooth curve through every point, as lightweight-charts'
+    /// `LineType.Curved`: a monotone cubic (Steffen's slope limiter, the
+    /// same control points as lightweight-charts), so the curve never
+    /// overshoots a point (peaks and troughs get horizontal tangents) and the
+    /// first and last segments leave their points straight along the chord.
+    ///
+    /// Curves are tessellated when one point is drawn per bar, into
+    /// [`Lod::curve_steps`](crate::Lod::curve_steps) pieces per bar gap
+    /// (see [`curve_steps_for`](crate::curve_steps_for)); when zoomed out
+    /// further (coarser LOD levels) points are a few pixels apart and the
+    /// line is drawn straight. A line breaks at `NaN` gaps, and each piece
+    /// starts and ends along its chord. Dashed curved lines are drawn
+    /// straight for now (dash phase is per segment on the GPU).
+    Curved,
 }
 
 /// What a line shows when several bars share one screen slot (zoomed out).
@@ -83,6 +97,15 @@ impl LineStyle {
     }
     pub fn steps(mut self) -> Self {
         self.line_type = LineType::WithSteps;
+        self
+    }
+    /// A smooth monotone curve through the points ([`LineType::Curved`]).
+    pub fn curved(mut self) -> Self {
+        self.line_type = LineType::Curved;
+        self
+    }
+    pub fn line_type(mut self, line_type: LineType) -> Self {
+        self.line_type = line_type;
         self
     }
     pub fn lod(mut self, lod: LineLod) -> Self {

@@ -155,20 +155,22 @@ idiomatic Rust, at millions of bars:
 | lightweight-charts | luxel | status |
 |---|---|---|
 | Candlestick, Bar, Line, Area, Baseline, Histogram series | `Series::{Candles, Bars, Line, Area, Baseline, Histogram}` with matching style options | ✅ |
-| Line styles (solid/dotted/dashed), step lines, point markers | `LineStyle { dash, line_type, point_markers }` | ✅ |
+| Line styles (solid/dotted/dashed), step and curved lines, point markers | `LineStyle { dash, line_type, point_markers }`, `LineType::{Simple, WithSteps, Curved}` (lightweight-charts' monotone curve, tessellated by zoom) | ✅ |
 | Series markers (arrows, circle, square; above/below/in bar, at price) | `Markers`, `Marker`, `MarkerPosition` (+ diamond; stacking), on the main series | ✅ |
 | Price lines with title and axis label | `PriceLine` | ✅ |
-| Last-value line and label | `Chart::last_value` (main series, as drawn) | ✅ |
+| Last-value label and price line on any series (`lastValueVisible`, `priceLineVisible`, `priceLineSource`, width, colour, style) | `LastValue`, `PriceLineSource` via `Chart::last_value_options` (on by default for the main series) | ✅ |
+| Series title and visibility | `Chart::{title, visible}` or `SeriesOptions` (`Chart::series_options`) | ✅ |
 | `update()` for real-time data, shift on new bar | `push` / `update_last` on every series type (caches invalidate automatically); `ChartStyle::follow_new_bars` | ✅ |
 | `fitContent`, `scrollToRealTime`, visible logical range | `ChartState::{fit_content, scroll_to_real_time, set_visible_logical_range}` | ✅ |
 | Coordinate conversions | `ChartState::{logical_to_x, x_to_logical, price_to_y, y_to_price}` | ✅ |
 | Click / crosshair-move / visible-range-change events | `ChartResponse::{clicked, hovered, visible_range_changed}` (hit = main-series bar + price) | ✅ |
+| Crosshair modes (normal, magnet, magnet OHLC, hidden), line and label options, series crosshair markers | `CrosshairOptions` via `Chart::crosshair` (`CrosshairOptions::lightweight()` for lightweight-charts' look), `CrosshairMarker` | ✅ |
 | Custom price and time formatters | `Chart::{price_formatter, time_formatter}` | ✅ |
 | Light / dark themes | `ChartStyle::{light, dark}` | ✅ |
 | Normal, logarithmic, percentage and indexed-to-100 price scales | `PriceScaleMode`, per scale via `Chart::price_scale` | ✅ |
 | Multiple panes, left/right/overlay price scales, scale margins | `Chart::{pane, scale, price_scale, pane_stretch}`; drag the separators to resize | ✅ |
+| Inverted scales, `autoScale`, drag an axis to scale it, double-click to reset | `PriceScaleOptions::{invert_scale, auto_scale}`, `ChartState::{set_auto_scale, reset_price_scale, reset_time_scale}`, `Chart::{axis_drag_scale, axis_double_click_reset}`; a pane pans its main price scale vertically once that scale is manual | ✅ |
 | Time-based ranges and coordinates (`setVisibleRange`, `timeToCoordinate`) | bar-index API today; `OhlcSeries::index_of_time` converts | 🔜 |
-| Curved lines, series title/visibility, per-series last value, crosshair modes, inverted scales, price-axis drag to scale | | 🔜 |
 | Time zones, watermark, screenshot API, plugins | | 🔜 |
 | Millions of bars, order-book heatmap, native desktop | ✅ (beyond lightweight-charts) | ✅ |
 
@@ -183,8 +185,8 @@ it, and loads it from a CDN solely for the benchmark page.
 |---|---|---|
 | [`luxel-core`](crates/luxel-core) | `Pyramid<T: Aggregate>` (generic LOD tree), `Heatmap` (column LOD by max), d3-style scales (linear, log, time, band), nice ticks, `Camera2D`, GPU primitive types | `bytemuck` |
 | [`luxel-gpu`](crates/luxel-gpu) | wgpu renderer: `Renderer` (pipelines) + `Layer` (instance buffers + view) | `wgpu` |
-| [`luxel-finance`](crates/luxel-finance) | Series types (candlestick, OHLC bar, line, area, baseline, histogram) with styles, markers, price lines, volume, SMA/EMA, streaming `push`/`update_last` with revision tracking | core |
-| [`luxel-egui`](crates/luxel-egui) | Ready-made egui chart widget: any mix of series in stacked panes with left/right/overlay price scales (normal, log, percentage, indexed), markers, price lines, last-value line, order-book heatmap, volume pane, smooth price axes, crosshair, hover/click events, time-scale helpers, light/dark styles | `egui`, `egui-wgpu` |
+| [`luxel-finance`](crates/luxel-finance) | Series types (candlestick, OHLC bar, line, area, baseline, histogram) with styles (step and curved lines), markers, price lines, last-value options, volume, SMA/EMA, streaming `push`/`update_last` with revision tracking | core |
+| [`luxel-egui`](crates/luxel-egui) | Ready-made egui chart widget: any mix of series in stacked panes with left/right/overlay price scales (normal, log, percentage, indexed, inverted; autoscaled or dragged), series titles, visibility and last values, markers, price lines, order-book heatmap, volume pane, smooth price axes, crosshair modes with magnet, hover/click events, time-scale helpers, light/dark styles | `egui`, `egui-wgpu` |
 | [`luxel-demo`](examples/luxel-demo) | egui app (native + browser): every series type, trades as markers, 100K / 1M / 10M bars, heatmap, scripted benchmark mode | eframe |
 
 `luxel-core` has no GPU or GUI dependency. `luxel-gpu` depends only on
@@ -231,7 +233,9 @@ luxel_egui::install(cc.wgpu_render_state.as_ref().unwrap());
 
 // every frame:
 let resp = Chart::new("btc", &series)                     // candlesticks (or .bars(..))
-    .line(&sma50, LineStyle::new(Rgba::rgb(255, 193, 7)))   // any series, in draw order
+    .line(&sma50, LineStyle::new(Rgba::rgb(255, 193, 7)).curved()) // any series, in draw order
+    .title("SMA 50")                                        // options of the series just added
+    .last_value_options(LastValue::default())
     .markers(&trades)                                       // buy/sell arrows
     .price_line(PriceLine::new(entry, Rgba::rgb(255, 152, 0)).title("entry"))
     .heatmap(&order_book)                                   // optional liquidity layer
@@ -240,6 +244,7 @@ let resp = Chart::new("btc", &series)                     // candlesticks (or .b
         PriceScaleOptions::default().mode(PriceScaleMode::Logarithmic))
     .pane(1).histogram(&macd, HistogramStyle::default())    // indicator pane below
     .pane(2).scale(PriceScaleId::Left).line(&rsi, LineStyle::default())
+    .crosshair(CrosshairOptions::lightweight())             // magnet, dashed lines, labels
     .style(ChartStyle::light())
     .show(ui, &mut self.chart_state);
 
@@ -251,7 +256,10 @@ if let Some(hit) = resp.clicked {
 The price and volume axes follow the visible range with a critically damped
 spring instead of snapping, so zooming feels continuous
 (`ChartStyle::y_smooth_secs`, 0 to snap). Volume is plotted per bar, so its
-scale doesn't jump when the zoom crosses an LOD level.
+scale doesn't jump when the zoom crosses an LOD level. Drag a price axis to
+scale it (its autoscale turns off; once a pane's main price scale, the
+right one if shown, is manual, dragging the pane pans it vertically too),
+drag the time axis to zoom, and double-click either to reset.
 
 ### With any wgpu host
 
@@ -338,7 +346,8 @@ order-book heatmaps); everything it needs lives in the general engine.
 - [x] Volume pane
 - [x] Log / percentage / indexed price scales in the widget
 - [x] Multiple synced panes with left/right/overlay price scales
-- [ ] Price-axis drag to scale, inverted scales
+- [x] Price-axis drag to scale, inverted scales
+- [ ] Dash phase along curved lines (dashed curves are drawn straight for now)
 - [ ] More indicators (RSI, MACD, Bollinger, VWAP), incremental on `push`
 - [ ] Drawing tools (trendline, fib, rectangle) anchored in data space
 - [ ] Footprint / volume profile / order-flow from tick data

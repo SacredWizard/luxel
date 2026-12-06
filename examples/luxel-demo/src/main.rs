@@ -11,17 +11,26 @@
 //! * `view=all`: start fully zoomed out
 //! * `kind=candles|bars|line|area|baseline`, `theme=light|dark`: starting view
 //! * `scale=log|pct|idx`: price-scale mode; `panes=1`: MACD and RSI panes
+//! * `invert=1`: inverted price scale; `autoscale=0`: start with the price
+//!   scale fixed (drag the axis to scale it, the pane to move it)
+//! * `curve=1`: curved lines; `labels=1`: series titles and last values
+//! * `crosshair=magnet|ohlc|hidden`: lightweight-charts' crosshair modes;
+//!   `source=visible`: price lines follow the last bar in view
+//! * `back=N`: end the view N bars before the latest (with `last`);
+//!   `hover=x,y`: hold the pointer there (screenshots of the crosshair)
 //! * `last=N`: show the last N bars; `toolbar=0`: hide the controls (screenshots)
 //! * `shot=path.ppm` (native only): save a screenshot after a few frames and exit
 
 use eframe::egui;
 use luxel_core::{Heatmap, Rgba, Shape};
 use luxel_egui::{
-    Chart, ChartState, ChartStyle, PriceScaleId, PriceScaleMode, PriceScaleOptions, Series,
+    Chart, ChartState, ChartStyle, CrosshairMode, CrosshairOptions, PriceScaleId, PriceScaleMode,
+    PriceScaleOptions, Series,
 };
 use luxel_finance::{
-    AreaStyle, BarStyle, BaselineStyle, HistogramSeries, LineSeries, LineStyle, Marker,
-    MarkerPosition, Markers, OhlcSeries, PriceLine, ema, random_walk, sma, synthetic_book,
+    AreaStyle, BarStyle, BaselineStyle, HistogramSeries, LastValue, LineDash, LineSeries,
+    LineStyle, LineType, Marker, MarkerPosition, Markers, OhlcSeries, PriceLine, PriceLineSource,
+    ema, random_walk, sma, synthetic_book,
 };
 
 /// How the main series is drawn (the lightweight-charts series types).
@@ -61,6 +70,19 @@ struct App {
     show_book: bool,
     show_panes: bool,
     mode: PriceScaleMode,
+    inverted: bool,
+    curved: bool,
+    /// Titles and last-value labels / lines on the indicator series.
+    labels: bool,
+    /// `None`: the plain crosshair; else lightweight-charts' in this mode.
+    crosshair: Option<CrosshairMode>,
+    /// Price lines follow the last bar in view instead of the latest bar.
+    source_visible: bool,
+    /// A pointer position held every frame (`hover=x,y`).
+    hover: Option<egui::Pos2>,
+    /// Autoscale option of the main price scale (the chart turns it off
+    /// when the axis is dragged; the toolbar shows the chart's state).
+    auto_scale: bool,
     frames: u64,
     ui_ms: f64,
     bench: Option<Bench>,
@@ -145,6 +167,21 @@ impl App {
                 Some("idx") => PriceScaleMode::IndexedTo100,
                 _ => PriceScaleMode::Normal,
             },
+            inverted: option("invert").is_some_and(|v| v != "0"),
+            curved: option("curve").is_some_and(|v| v != "0"),
+            labels: option("labels").is_some_and(|v| v != "0"),
+            source_visible: option("source").as_deref() == Some("visible"),
+            hover: option("hover").and_then(|v| {
+                let (x, y) = v.split_once(',')?;
+                Some(egui::pos2(x.parse().ok()?, y.parse().ok()?))
+            }),
+            crosshair: match option("crosshair").as_deref() {
+                Some("magnet") => Some(CrosshairMode::Magnet),
+                Some("ohlc") => Some(CrosshairMode::MagnetOhlc),
+                Some("hidden") => Some(CrosshairMode::Hidden),
+                _ => None,
+            },
+            auto_scale: option("autoscale").as_deref() != Some("0"),
             frames: 0,
             ui_ms: 0.0,
             bench: option("bench").map(|_| Bench::new()),
@@ -161,6 +198,11 @@ impl App {
         app.light = option("theme").as_deref() == Some("light");
         if let Some(last) = option("last").and_then(|v| v.parse::<usize>().ok()) {
             app.chart.show_last(n, last);
+            if let Some(back) = option("back").and_then(|v| v.parse::<usize>().ok()) {
+                let end = n.saturating_sub(back) as f64;
+                app.chart
+                    .set_visible_logical_range(end - last as f64, end + 2.0);
+            }
         }
         if option("view").as_deref() == Some("all") {
             app.chart.show_all(n);
@@ -311,6 +353,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(p) = self.hover {
+            raw.events.push(egui::Event::PointerMoved(p));
+        }
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let t0 = now_ms();
@@ -356,6 +404,32 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.mode, m, mode_label(m));
                             }
                         });
+                    ui.checkbox(&mut self.inverted, "Inverted");
+                    ui.checkbox(&mut self.curved, "Curved");
+                    ui.checkbox(&mut self.labels, "Series labels");
+                    egui::ComboBox::from_id_salt("crosshair")
+                        .selected_text(crosshair_label(self.crosshair))
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                None,
+                                Some(CrosshairMode::Magnet),
+                                Some(CrosshairMode::MagnetOhlc),
+                                Some(CrosshairMode::Hidden),
+                            ] {
+                                ui.selectable_value(&mut self.crosshair, m, crosshair_label(m));
+                            }
+                        });
+                    let mut auto = self.chart.auto_scale(0, PriceScaleId::Right);
+                    if ui
+                        .checkbox(&mut auto, "Auto scale")
+                        .on_hover_text(
+                            "Drag the price axis to scale it, the pane to move it; \
+                             double-click the axis to fit again",
+                        )
+                        .changed()
+                    {
+                        self.chart.set_auto_scale(0, PriceScaleId::Right, auto);
+                    }
                     ui.checkbox(&mut self.light, "Light");
                     ui.separator();
                     let s = self.chart.stats;
@@ -390,14 +464,43 @@ impl eframe::App for App {
                     style.y_smooth_secs = t; // e.g. smooth=0 to compare with snapping
                 }
                 let blue = Rgba::rgb(41, 98, 255);
+                let lt = if self.curved {
+                    LineType::Curved
+                } else {
+                    LineType::Simple
+                };
+                // titles and last values on the indicators, when asked for
+                let source = if self.source_visible {
+                    PriceLineSource::LastVisible
+                } else {
+                    PriceLineSource::LastBar
+                };
+                let (lv, title) = if self.labels {
+                    (LastValue::default().source(source), true)
+                } else {
+                    (LastValue::HIDDEN, false)
+                };
+                let t = |s: &'static str| if title { s } else { "" };
                 let main = match self.kind {
                     Kind::Candles => Some(Series::Candles(&self.series, Default::default())),
                     Kind::Bars => Some(Series::Bars(&self.series, BarStyle::default())),
-                    Kind::Line => Some(Series::Line(&self.closes, LineStyle::new(blue))),
-                    Kind::Area => Some(Series::Area(&self.closes, AreaStyle::new(blue))),
+                    Kind::Line => Some(Series::Line(
+                        &self.closes,
+                        LineStyle::new(blue).line_type(lt),
+                    )),
+                    Kind::Area => Some(Series::Area(
+                        &self.closes,
+                        AreaStyle {
+                            line: LineStyle::new(blue).line_type(lt),
+                            ..AreaStyle::new(blue)
+                        },
+                    )),
                     Kind::Baseline => Some(Series::Baseline(
                         &self.closes,
-                        BaselineStyle::new(self.baseline_base),
+                        BaselineStyle {
+                            line_type: lt,
+                            ..BaselineStyle::new(self.baseline_base)
+                        },
                     )),
                 };
                 let mut chart = Chart::new("main", &self.series)
@@ -407,22 +510,42 @@ impl eframe::App for App {
                     .price_scale(
                         0,
                         PriceScaleId::Right,
-                        PriceScaleOptions::default().mode(self.mode),
+                        PriceScaleOptions::default()
+                            .mode(self.mode)
+                            .invert_scale(self.inverted)
+                            .auto_scale(self.auto_scale),
                     );
                 if self.show_book {
                     chart = chart.heatmap(&self.book);
                 }
-                if self.show_ma {
-                    chart = chart
-                        .line(
-                            &self.sma50,
-                            LineStyle::new(Rgba::rgb(255, 193, 7)).width(1.5),
-                        )
-                        .line(
-                            &self.ema200,
-                            LineStyle::new(Rgba::rgb(171, 71, 188)).width(1.5),
-                        );
+                if let Some(m) = self.crosshair {
+                    chart = chart.crosshair(CrosshairOptions::lightweight().mode(m));
                 }
+                if self.source_visible {
+                    chart = chart.last_value_options(
+                        LastValue::default().dash(LineDash::Dotted).source(source),
+                    );
+                }
+                // hidden (not removed) when off: the layout stays put
+                chart = chart
+                    .line(
+                        &self.sma50,
+                        LineStyle::new(Rgba::rgb(255, 193, 7))
+                            .width(1.5)
+                            .line_type(lt),
+                    )
+                    .visible(self.show_ma)
+                    .title(t("SMA 50"))
+                    .last_value_options(lv)
+                    .line(
+                        &self.ema200,
+                        LineStyle::new(Rgba::rgb(171, 71, 188))
+                            .width(1.5)
+                            .line_type(lt),
+                    )
+                    .visible(self.show_ma)
+                    .title(t("EMA 200"))
+                    .last_value_options(lv);
                 if self.show_trades {
                     chart = chart.markers(&self.trades);
                 }
@@ -440,16 +563,22 @@ impl eframe::App for App {
                         .pane(1)
                         .histogram(&self.macd, Default::default())
                         .line(&self.macd_line, LineStyle::new(blue).width(1.5))
+                        .title(t("MACD"))
+                        .last_value_options(lv)
                         .line(
                             &self.macd_signal,
                             LineStyle::new(Rgba::rgb(255, 152, 0)).width(1.5),
                         )
+                        .title(t("Signal"))
+                        .last_value_options(lv)
                         .pane(2)
                         .scale(PriceScaleId::Left)
                         .line(
                             &self.rsi,
                             LineStyle::new(Rgba::rgb(171, 71, 188)).width(1.5),
-                        );
+                        )
+                        .title(t("RSI 14"))
+                        .last_value_options(lv);
                 }
                 chart.show(ui, &mut self.chart);
             });
@@ -569,6 +698,16 @@ fn main() {
             .await
             .expect("start");
     });
+}
+
+fn crosshair_label(m: Option<CrosshairMode>) -> &'static str {
+    match m {
+        None => "Plain crosshair",
+        Some(CrosshairMode::Magnet) => "Magnet crosshair",
+        Some(CrosshairMode::MagnetOhlc) => "Magnet OHLC crosshair",
+        Some(CrosshairMode::Hidden) => "Hidden crosshair",
+        Some(CrosshairMode::Normal) => "Normal crosshair",
+    }
 }
 
 fn mode_label(m: PriceScaleMode) -> &'static str {

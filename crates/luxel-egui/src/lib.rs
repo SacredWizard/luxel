@@ -41,15 +41,17 @@ use luxel_core::{
 };
 use luxel_finance::{
     AreaStyle, Bar, BarStyle, BaselineStyle, CandleStyle, HistogramSeries, HistogramStyle,
-    LineDash, LineSeries, LineStyle, Lod, MarkerLabel, Markers, OhlcSeries, PriceLine, PriceMap,
-    area, avg_volume, baseline, candles, histogram, hline, line, markers, ohlc_bars, price_lines,
-    volume,
+    LastValue, LineDash, LineSeries, LineStyle, LineType, Lod, MarkerLabel, Markers, OhlcSeries,
+    PriceLine, PriceLineSource, PriceMap, area, avg_volume, baseline, candles, curve_steps_for,
+    histogram, hline, line, markers, ohlc_bars, price_lines, volume,
 };
 use luxel_gpu::{Layer, Renderer};
 
+mod crosshair;
 mod scale;
+pub use crosshair::{CrosshairLine, CrosshairMarker, CrosshairMode, CrosshairOptions};
 pub use scale::{DEFAULT_MARGIN, PriceScaleId, PriceScaleMode, PriceScaleOptions};
-use scale::{SeriesMap, decimals, fit_with_margins};
+use scale::{SeriesMap, decimals, drag_scale, fit_with_margins, pan_scale};
 
 // ---------------------------------------------------------------------------
 // GPU plumbing
@@ -91,8 +93,8 @@ impl Instances {
 /// copy is older, so an upload can never be lost.
 struct PaneCallback {
     id: egui::Id,
-    layers: Vec<(u16, Arc<Instances>, GpuTransform)>,
-    stamp: u64,
+    /// (slot, instances, transform, stamp of the instances)
+    layers: Vec<(u16, Arc<Instances>, GpuTransform, u64)>,
     /// Pane rectangle in points; the GPU viewport is the same rect rounded
     /// to whole pixels the way egui-wgpu rounds it.
     rect: ERect,
@@ -116,16 +118,16 @@ impl egui_wgpu::CallbackTrait for PaneCallback {
             (self.rect.max.x * ppp).round() - (self.rect.min.x * ppp).round(),
             (self.rect.max.y * ppp).round() - (self.rect.min.y * ppp).round(),
         ];
-        for (slot, inst, transform) in &self.layers {
+        for (slot, inst, transform, new_stamp) in &self.layers {
             let (layer, stamp) = layers
                 .entry((self.id, *slot))
                 .or_insert_with(|| (Layer::new(device, renderer), u64::MAX));
-            if *stamp != self.stamp {
+            if *stamp != *new_stamp {
                 layer.set_bands(device, queue, &inst.bands);
                 layer.set_rects(device, queue, &inst.rects);
                 layer.set_segments(device, queue, &inst.segs);
                 layer.set_points(device, queue, &inst.pts);
-                *stamp = self.stamp;
+                *stamp = *new_stamp;
             }
             layer.set_view(queue, *transform, size);
         }
@@ -160,7 +162,9 @@ pub struct ChartStyle {
     pub grid: Color32,
     pub text: Color32,
     pub crosshair: Color32,
-    /// Text on top of coloured axis labels.
+    /// Text on coloured axis labels and label boxes; light fills (a
+    /// yellow series, say) get black text instead, for contrast (as in
+    /// lightweight-charts).
     pub label_text: Color32,
     /// Response time (seconds) of the auto-fitting price/volume axes: a
     /// critically damped spring that follows the visible range smoothly
@@ -230,6 +234,8 @@ struct CacheKey {
     row_step: usize,
     /// Point markers are only built when zoomed in.
     zoomed_in: bool,
+    /// Pieces per bar gap of curved lines (power-of-two zoom buckets).
+    curve_steps: u32,
 }
 
 /// What a GPU layer draws.
@@ -257,7 +263,7 @@ struct CachedLayer {
     inst: Arc<Instances>,
 }
 
-/// Auto-fitting state of one price scale.
+/// Fitting state of one price scale.
 #[derive(Clone, Copy, Debug)]
 struct ScaleState {
     lo: Spring,
@@ -266,12 +272,37 @@ struct ScaleState {
     /// pane 0's right scale, else the first series on it) the springs'
     /// values are in.
     map: SeriesMap,
-    /// Visible range in scale units.
+    /// Visible range in scale units (always `lo < hi`; an inverted scale
+    /// flips only where it is drawn).
     y: (f64, f64),
+    /// Autoscale in effect: the option, unless the axis was dragged since
+    /// (lightweight-charts keeps one flag that both write).
+    auto: bool,
+    /// The `auto_scale` option last frame (a change of it applies once).
+    opt_auto: bool,
+    /// `invert_scale` last frame.
+    inverted: bool,
+    /// Margins above the high end and below the low end of the range last
+    /// frame ([`PriceScaleOptions::range_margins`], clamped).
+    margins: (f64, f64),
+    /// Kept only because all its series are hidden (nothing to fit).
+    frozen: bool,
+}
+
+/// [`PriceScaleOptions::range_margins`] clamped as the fit uses them.
+fn clamped_margins(o: &PriceScaleOptions) -> (f64, f64) {
+    let (a, b) = o.range_margins();
+    ((a as f64).clamp(0.0, 0.45), (b as f64).clamp(0.0, 0.45))
 }
 
 impl ScaleState {
-    fn snapped(target: (f64, f64), map: SeriesMap) -> Self {
+    fn snapped(target: (f64, f64), map: SeriesMap, opts: &PriceScaleOptions) -> Self {
+        // percentage / indexed scales always start autoscaled (as
+        // lightweight-charts' setMode does)
+        let relative = matches!(
+            map.mode,
+            PriceScaleMode::Percentage | PriceScaleMode::IndexedTo100
+        );
         Self {
             lo: Spring {
                 x: target.0,
@@ -283,6 +314,11 @@ impl ScaleState {
             },
             map,
             y: target,
+            auto: opts.auto_scale || relative,
+            opt_auto: opts.auto_scale,
+            inverted: opts.invert_scale,
+            margins: clamped_margins(opts),
+            frozen: false,
         }
     }
 
@@ -298,17 +334,138 @@ impl ScaleState {
         }
         self.map = to;
     }
+
+    /// Set the range by hand (axis drag, vertical pan): autoscale off.
+    fn set_manual(&mut self, y: (f64, f64)) {
+        if y.0.is_finite() && y.1.is_finite() && y.1 > y.0 && y != self.y {
+            self.auto = false;
+            self.lo = Spring { x: y.0, v: 0.0 };
+            self.hi = Spring { x: y.1, v: 0.0 };
+            self.y = y;
+        }
+    }
+
+    /// One frame: follow `target` (the fitted range of the data in view,
+    /// `None` if none) while autoscaling, else keep the manual range.
+    /// Returns true while animating.
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        target: Option<(f64, f64)>,
+        reference: SeriesMap,
+        opts: &PriceScaleOptions,
+        overlay: bool,
+        dt: f64,
+        t: f64,
+    ) -> bool {
+        if opts.auto_scale != self.opt_auto {
+            self.opt_auto = opts.auto_scale;
+            self.auto = opts.auto_scale;
+        }
+        let relative = matches!(
+            reference.mode,
+            PriceScaleMode::Percentage | PriceScaleMode::IndexedTo100
+        );
+        if self.map.mode != reference.mode {
+            // the springs hold values in the old units: refit (once, even
+            // when manual, like lightweight-charts); percentage / indexed
+            // scales autoscale again
+            if let Some(target) = target {
+                let auto = self.auto || relative;
+                *self = ScaleState {
+                    auto,
+                    ..ScaleState::snapped(target, reference, opts)
+                };
+                self.opt_auto = opts.auto_scale;
+            }
+            return false;
+        }
+        if self.map != reference {
+            self.rebase(reference);
+        }
+        if overlay {
+            self.auto = true;
+        }
+        if opts.invert_scale != self.inverted {
+            // the flip is instant; an autoscaled range with uneven margins
+            // has a new target, which it takes at once too
+            self.inverted = opts.invert_scale;
+            if self.auto
+                && let Some(target) = target
+            {
+                self.lo = Spring {
+                    x: target.0,
+                    v: 0.0,
+                };
+                self.hi = Spring {
+                    x: target.1,
+                    v: 0.0,
+                };
+            }
+        }
+        let m = clamped_margins(opts);
+        if m != self.margins {
+            // a manual range keeps the data window inside the margins
+            // (lightweight-charts' price range) when they change or swap
+            // sides (inversion); the margins stay at the screen edges
+            if !self.auto {
+                let (t, b) = self.margins;
+                let s = self.hi.x - self.lo.x;
+                let (ilo, ihi) = (self.lo.x + b * s, self.hi.x - t * s);
+                let s2 = (ihi - ilo) / (1.0 - m.0 - m.1);
+                let lo = ilo - m.1 * s2;
+                if lo.is_finite() && s2.is_finite() && s2 > 0.0 {
+                    self.lo.x = lo;
+                    self.hi.x = lo + s2;
+                }
+            }
+            self.margins = m;
+        }
+        let mut animating = false;
+        if self.auto
+            && let Some(target) = target
+        {
+            let eps = (target.1 - target.0) * 1e-4;
+            animating |= self.lo.step(target.0, dt, t, eps);
+            animating |= self.hi.step(target.1, dt, t, eps);
+            self.y = if self.hi.x > self.lo.x {
+                (self.lo.x, self.hi.x)
+            } else {
+                target
+            };
+        } else {
+            self.lo.v = 0.0;
+            self.hi.v = 0.0;
+            if self.hi.x > self.lo.x {
+                self.y = (self.lo.x, self.hi.x);
+            }
+        }
+        animating
+    }
 }
 
 /// A coloured price-axis label and, for price lines, its title box.
 struct AxisLabel {
+    /// Pane and axis side (left or right) it is on.
+    group: (usize, PriceScaleId),
     /// The box on the price axis (its vertical extent is used even when
     /// only a title is shown).
     rect: ERect,
-    color: Rgba,
+    /// Box colour (opaque).
+    fill: Color32,
     text: Option<Arc<egui::Galley>>,
     title: Option<Arc<egui::Galley>>,
 }
+
+/// An axis label before layout: its group (pane, side), the y it points
+/// at, colour, value text and title.
+type RawLabel<'t> = (
+    (usize, PriceScaleId),
+    f32,
+    Rgba,
+    Option<String>,
+    Option<&'t str>,
+);
 
 /// A critically damped spring (value + velocity) for smooth axis fitting.
 #[derive(Clone, Copy, Debug, Default)]
@@ -350,6 +507,8 @@ struct Geometry {
     ppp: f64,
     /// How the main series maps into its scale (pane 0, right).
     main_map: SeriesMap,
+    /// Pane 0's right scale is inverted.
+    main_inverted: bool,
 }
 
 impl Default for Geometry {
@@ -358,6 +517,7 @@ impl Default for Geometry {
             price: ERect::NOTHING,
             ppp: 0.0,
             main_map: SeriesMap::new(PriceScaleMode::Normal, 1.0),
+            main_inverted: false,
         }
     }
 }
@@ -386,6 +546,33 @@ pub struct ChartState {
     prev_n: usize,
     /// Pane heights set by dragging the separators (empty = the chart's).
     pane_stretch: Vec<f32>,
+    /// Autoscale turned on/off through the API, applied next frame.
+    auto_requests: Vec<((usize, PriceScaleId), bool)>,
+    /// Scales dropped while autoscaling against their options (turned on
+    /// at run time), to autoscale again when they come back; forgotten
+    /// with the scale once no series uses it.
+    kept_auto: Vec<(usize, PriceScaleId)>,
+    /// An axis being dragged to scale it.
+    axis_drag: Option<AxisDrag>,
+    /// Price lines following the last bar in view: per series index, a
+    /// hash of what they show, their instances and stamp.
+    live: Vec<(usize, u64, Arc<Instances>, u64)>,
+}
+
+/// A drag on an axis (lightweight-charts' `axisPressedMouseMove`).
+#[derive(Clone, Copy, Debug)]
+enum AxisDrag {
+    /// Price axis of a scale: pointer height above the pane bottom at the
+    /// press and the scale's range then.
+    Price {
+        key: (usize, PriceScaleId),
+        mode: PriceScaleMode,
+        start: f32,
+        snap: (f64, f64),
+    },
+    /// Time axis: pointer x (from the pane's left edge) at the press and
+    /// the visible width then.
+    Time { start: f32, width: f64 },
 }
 
 /// A camera request that needs the series length (applied on next show).
@@ -393,6 +580,7 @@ pub struct ChartState {
 enum Pending {
     FitContent,
     RealTime,
+    ResetTime,
 }
 
 impl Default for ChartState {
@@ -413,6 +601,10 @@ impl Default for ChartState {
             last_x: (0.0, 0.0),
             prev_n: 0,
             pane_stretch: Vec::new(),
+            auto_requests: Vec::new(),
+            kept_auto: Vec::new(),
+            axis_drag: None,
+            live: Vec::new(),
         }
     }
 }
@@ -483,8 +675,9 @@ impl ChartState {
     /// right price scale, in whatever mode it is in).
     pub fn price_to_y(&self, price: f64) -> Option<f32> {
         let y = self.geom.main_map.scale_of(price);
+        let cam = self.cam.invert_y(self.geom.main_inverted);
         (self.geom.ppp > 0.0 && y.is_finite())
-            .then(|| self.geom.price.min.y + (self.cam.to_px(0.0, y).1 / self.geom.ppp) as f32)
+            .then(|| self.geom.price.min.y + (cam.to_px(0.0, y).1 / self.geom.ppp) as f32)
     }
 
     /// Main-series price under a screen y (egui points).
@@ -492,15 +685,73 @@ impl ChartState {
         (self.geom.ppp > 0.0).then(|| {
             let s = self
                 .cam
+                .invert_y(self.geom.main_inverted)
                 .from_px(0.0, (y - self.geom.price.min.y) as f64 * self.geom.ppp)
                 .1;
             self.geom.main_map.price_of(s)
         })
     }
 
+    /// Whether a price scale fits the data in view (lightweight-charts'
+    /// `priceScale(id).options().autoScale`). `true` for a scale not shown
+    /// yet (until its first frame decides from its options).
+    pub fn auto_scale(&self, pane: usize, id: PriceScaleId) -> bool {
+        if let Some((_, on)) = self.auto_requests.iter().find(|(k, _)| *k == (pane, id)) {
+            return *on;
+        }
+        if self.kept_auto.contains(&(pane, id)) {
+            return true;
+        }
+        self.scales.get(&(pane, id)).is_none_or(|s| s.auto)
+    }
+
+    /// Turn autoscale of a price scale on or off (lightweight-charts'
+    /// `priceScale(id).setAutoScale`). Off keeps the current range, which
+    /// the price axis and the pane then move by dragging.
+    pub fn set_auto_scale(&mut self, pane: usize, id: PriceScaleId, on: bool) {
+        self.auto_requests.retain(|(k, _)| *k != (pane, id));
+        self.kept_auto.retain(|k| *k != (pane, id));
+        self.auto_requests.push(((pane, id), on));
+    }
+
+    /// Fit a price scale to the data again (double-click on its axis).
+    pub fn reset_price_scale(&mut self, pane: usize, id: PriceScaleId) {
+        self.set_auto_scale(pane, id, true);
+    }
+
+    /// Back to the default zoom at the latest bars (double-click on the
+    /// time axis; lightweight-charts' `timeScale().resetTimeScale()`).
+    pub fn reset_time_scale(&mut self) {
+        self.pending = Some(Pending::ResetTime);
+        self.placed = true;
+    }
+
+    /// Forget a scale's state; an autoscale turned on at run time (that
+    /// its options don't give) is kept for when it comes back.
+    fn drop_scale(&mut self, key: (usize, PriceScaleId)) {
+        if let Some(s) = self.scales.remove(&key)
+            && s.auto
+            && !s.opt_auto
+            && !self.auto_requests.iter().any(|(k, _)| *k == key)
+            && !self.kept_auto.contains(&key)
+        {
+            self.kept_auto.push(key);
+        }
+    }
+
     fn snap_axes(&mut self) {
         self.pending = None; // the latest explicit camera call wins
-        self.scales.clear(); // fit instantly on the next frame
+        // autoscaled scales fit instantly on the next frame; manual ranges
+        // stay (a time-scale change leaves them alone, as in lightweight-charts)
+        let auto: Vec<_> = self
+            .scales
+            .iter()
+            .filter(|(_, s)| s.auto && !s.frozen)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in auto {
+            self.drop_scale(key);
+        }
         self.vol = None;
         self.placed = true;
     }
@@ -534,8 +785,13 @@ pub struct Hit {
     /// pane or the gaps between panes).
     pub pane: Option<usize>,
     /// Price at the pointer's height, in the hovered pane's main price scale
-    /// (its right scale, or the left one if it has no right scale).
+    /// (its right scale if shown, else its left one, else the scale of its
+    /// first series).
     pub price: Option<f64>,
+    /// Price at the crosshair's horizontal line on that scale: the pointer's
+    /// price, or the value the magnet snapped to
+    /// ([`CrosshairMode::Magnet`]).
+    pub crosshair_price: Option<f64>,
     /// Bars aggregated into one candle at the current zoom.
     pub bars_per_candle: usize,
 }
@@ -649,6 +905,105 @@ impl Series<'_> {
         (lo..n).find_map(finite)
     }
 
+    /// The last finite value at or before bar `i` and its index (searching
+    /// back to the start: a short scan, then a binary search over the range
+    /// pyramid for long `NaN` runs, `O(log² n)`).
+    fn last_value_at_or_before(&self, i: usize) -> Option<(usize, f64)> {
+        let n = self.len();
+        let i = i.min(n.checked_sub(1)?);
+        let finite = |k: usize| self.value_at(k).filter(|v| v.is_finite()).map(|v| (k, v));
+        if let Some(r) = (i.saturating_sub(63)..=i).rev().find_map(finite) {
+            return Some(r);
+        }
+        // largest k with a finite value in [k, i]
+        let has = |k: usize| self.data_range(k, i + 1).is_some();
+        if !has(0) {
+            return None;
+        }
+        let (mut lo, mut hi) = (0, i);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if has(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        (0..=lo).rev().find_map(finite)
+    }
+
+    /// What is drawn for the slot holding bar `i` at LOD `level` (each
+    /// series capped at its own coarsest level): the slot's first bar and
+    /// centre (bar position), its open / high / low / close (the value
+    /// four times for single-value series) and the value a magnet snaps to
+    /// (the close, the line's value, the histogram column).
+    fn slot_values(&self, level: usize, i: usize) -> Option<(usize, f64, [f64; 4], f64)> {
+        let slot_of = |max: usize| {
+            let k = level.min(max);
+            (k, 1usize << k)
+        };
+        let (start, slot, vals) = match self {
+            Series::Candles(x, _) | Series::Bars(x, _) => {
+                let (k, slot) = slot_of(x.pyramid().max_level());
+                let b = x.pyramid().level(k).get(i >> k)?;
+                ((i >> k) << k, slot, [b.open, b.high, b.low, b.close])
+            }
+            Series::Line(x, _) | Series::Area(x, _) | Series::Baseline(x, _) => {
+                let (k, slot) = slot_of(x.pyramid().max_level());
+                let start = (i >> k) << k;
+                // the slot's last finite value (what a line draws there)
+                let base = x.pyramid().base();
+                let end = (start + slot).min(base.len());
+                let v = base
+                    .get(start..end)?
+                    .iter()
+                    .rev()
+                    .map(|m| m.min)
+                    .find(|v| v.is_finite())?;
+                (start, slot, [v; 4])
+            }
+            Series::Histogram(x, st) => {
+                let (k, slot) = slot_of(x.pyramid().max_level());
+                let pk = x.pyramid().level(k).get(i >> k)?;
+                let v = if (pk.max - st.base).abs() >= (pk.min - st.base).abs() {
+                    pk.max
+                } else {
+                    pk.min
+                };
+                ((i >> k) << k, slot, [v; 4])
+            }
+        };
+        vals[3]
+            .is_finite()
+            .then_some((start, start as f64 + slot as f64 * 0.5, vals, vals[3]))
+    }
+
+    /// The series' colour at bar `i` showing value `v` (lightweight-charts'
+    /// bar colour: up / down for candles and bars, the line colour, the
+    /// side of the base for baselines).
+    fn bar_color(&self, i: usize, v: f64) -> Rgba {
+        match self {
+            Series::Candles(x, st) => match x.bars().get(i) {
+                Some(b) if b.close < b.open => st.down,
+                _ => st.up,
+            },
+            Series::Bars(x, st) => match x.bars().get(i) {
+                Some(b) if b.close < b.open => st.down,
+                _ => st.up,
+            },
+            Series::Line(_, st) => st.color,
+            Series::Area(_, st) => st.line.color,
+            Series::Baseline(_, st) => {
+                if v >= st.base_value {
+                    st.top_line
+                } else {
+                    st.bottom_line
+                }
+            }
+            Series::Histogram(h, st) => h.color_at(i).unwrap_or(st.color),
+        }
+    }
+
     /// Value range over `[s, e)` for autoscaling, including the base of
     /// baseline and histogram series, unless it can't be shown (a
     /// non-positive base on a log scale).
@@ -664,11 +1019,92 @@ impl Series<'_> {
     }
 }
 
+/// Which axes react to the pointer (lightweight-charts'
+/// `handleScale.axisPressedMouseMove` and `axisDoubleClickReset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AxisInteraction {
+    /// Price axes (each pane's left and right scale).
+    pub price: bool,
+    /// The time axis.
+    pub time: bool,
+}
+
+impl AxisInteraction {
+    pub const ALL: Self = Self {
+        price: true,
+        time: true,
+    };
+    pub const NONE: Self = Self {
+        price: false,
+        time: false,
+    };
+}
+
+impl Default for AxisInteraction {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Options every series has (lightweight-charts' `SeriesOptionsCommon`).
+/// Set them for the series added last with [`Chart::title`],
+/// [`Chart::visible`], [`Chart::last_value_options`],
+/// [`Chart::crosshair_marker`] or [`Chart::series_options`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeriesOptions<'a> {
+    /// Shown in a box in the pane next to the series' last-value label on
+    /// its price axis (empty: none).
+    pub title: &'a str,
+    /// A hidden series keeps its pane and scale (the layout doesn't move)
+    /// but is not drawn, not autoscaled and has no labels, markers or
+    /// crosshair snapping; for the main series that includes its markers
+    /// and price lines.
+    pub visible: bool,
+    /// Last-value label and price line. Off for added series by default
+    /// ([`LastValue::HIDDEN`]); the main series has a label and a dotted
+    /// line.
+    pub last_value: LastValue,
+    /// The dot the crosshair draws on line, area and baseline series (when
+    /// [`CrosshairOptions::series_markers`] is on).
+    pub crosshair_marker: CrosshairMarker,
+}
+
+impl Default for SeriesOptions<'_> {
+    fn default() -> Self {
+        Self {
+            title: "",
+            visible: true,
+            last_value: LastValue::HIDDEN,
+            crosshair_marker: CrosshairMarker::default(),
+        }
+    }
+}
+
+impl<'a> SeriesOptions<'a> {
+    pub fn title(mut self, title: &'a str) -> Self {
+        self.title = title;
+        self
+    }
+    pub fn visible(mut self, on: bool) -> Self {
+        self.visible = on;
+        self
+    }
+    pub fn last_value(mut self, last_value: LastValue) -> Self {
+        self.last_value = last_value;
+        self
+    }
+    pub fn crosshair_marker(mut self, marker: CrosshairMarker) -> Self {
+        self.crosshair_marker = marker;
+        self
+    }
+}
+
 /// A series with the pane and price scale it is drawn in.
 struct Placed<'a> {
     series: Series<'a>,
     pane: usize,
     scale: PriceScaleId,
+    opts: SeriesOptions<'a>,
 }
 
 /// The chart widget (builder).
@@ -692,10 +1128,14 @@ pub struct Chart<'a> {
     volume: bool,
     markers: Option<&'a Markers>,
     price_lines: Vec<PriceLine>,
-    last_value: bool,
+    /// Options of the main series.
+    main_opts: SeriesOptions<'a>,
+    crosshair: CrosshairOptions,
     style: ChartStyle,
     price_fmt: Option<&'a dyn Fn(f64) -> String>,
     time_fmt: Option<&'a dyn Fn(i64) -> String>,
+    axis_drag_scale: AxisInteraction,
+    axis_double_click_reset: AxisInteraction,
 }
 
 impl<'a> Chart<'a> {
@@ -714,10 +1154,19 @@ impl<'a> Chart<'a> {
             volume: false,
             markers: None,
             price_lines: Vec::new(),
-            last_value: true,
+            main_opts: SeriesOptions {
+                last_value: LastValue {
+                    dash: LineDash::Dotted,
+                    ..LastValue::default()
+                },
+                ..SeriesOptions::default()
+            },
+            crosshair: CrosshairOptions::default(),
             style: ChartStyle::default(),
             price_fmt: None,
             time_fmt: None,
+            axis_drag_scale: AxisInteraction::ALL,
+            axis_double_click_reset: AxisInteraction::ALL,
         }
     }
 
@@ -733,6 +1182,61 @@ impl<'a> Chart<'a> {
     fn placed(&self) -> impl Iterator<Item = (usize, PriceScaleId, &Series<'a>)> {
         let main = self.main_draw.iter().map(|s| (0, PriceScaleId::Right, s));
         main.chain(self.series.iter().map(|p| (p.pane, p.scale, &p.series)))
+    }
+
+    /// Options of each series of [`Chart::placed`], in the same order.
+    fn placed_opts(&self) -> impl Iterator<Item = SeriesOptions<'a>> + '_ {
+        let main = self.main_draw.iter().map(|_| self.main_opts);
+        main.chain(self.series.iter().map(|p| p.opts))
+    }
+
+    /// Options of the series added last (the main series if none).
+    fn last_opts(&mut self) -> &mut SeriesOptions<'a> {
+        match self.series.last_mut() {
+            Some(p) => &mut p.opts,
+            None => &mut self.main_opts,
+        }
+    }
+
+    /// Title of the series added last (the main series if none was added
+    /// yet): shown in the pane next to its last-value label.
+    pub fn title(mut self, title: &'a str) -> Self {
+        self.last_opts().title = title;
+        self
+    }
+
+    /// Show or hide the series added last (the main series if none was
+    /// added yet), keeping the layout (lightweight-charts' `visible`).
+    pub fn visible(mut self, on: bool) -> Self {
+        self.last_opts().visible = on;
+        self
+    }
+
+    /// Last-value label and price line of the series added last (the main
+    /// series if none was added yet). Added series have none by default.
+    pub fn last_value_options(mut self, last_value: LastValue) -> Self {
+        self.last_opts().last_value = last_value;
+        self
+    }
+
+    /// Crosshair marker of the series added last (the main series if none).
+    pub fn crosshair_marker(mut self, marker: CrosshairMarker) -> Self {
+        self.last_opts().crosshair_marker = marker;
+        self
+    }
+
+    /// All [`SeriesOptions`] of the series added last (the main series if
+    /// none was added yet).
+    pub fn series_options(mut self, opts: SeriesOptions<'a>) -> Self {
+        *self.last_opts() = opts;
+        self
+    }
+
+    /// Crosshair behaviour and look (default: luxel's plain crosshair;
+    /// [`CrosshairOptions::lightweight`] for lightweight-charts').
+    pub fn crosshair(mut self, options: CrosshairOptions) -> Self {
+        self.crosshair = options;
+        self
     }
 
     /// Draw the main series as OHLC bars.
@@ -784,6 +1288,7 @@ impl<'a> Chart<'a> {
             series: s,
             pane,
             scale,
+            opts: SeriesOptions::default(),
         });
         self
     }
@@ -828,9 +1333,11 @@ impl<'a> Chart<'a> {
         self
     }
 
-    /// Dashed line + axis label at the last close of the main series (on by default).
+    /// Last-value label and dotted price line of the main series (on by
+    /// default). [`Chart::last_value_options`] sets them in detail.
     pub fn last_value(mut self, on: bool) -> Self {
-        self.last_value = on;
+        self.main_opts.last_value.label = on;
+        self.main_opts.last_value.line = on;
         self
     }
 
@@ -883,6 +1390,23 @@ impl<'a> Chart<'a> {
             .collect()
     }
 
+    /// Which axes scale when dragged (default: both). Dragging a price axis
+    /// up zooms its scale in around the middle and turns its autoscale off;
+    /// dragging the time axis left zooms in, keeping the right edge.
+    /// Percentage and indexed scales don't scale by dragging.
+    pub fn axis_drag_scale(mut self, on: AxisInteraction) -> Self {
+        self.axis_drag_scale = on;
+        self
+    }
+
+    /// Which axes reset on a double-click (default: both): a price axis
+    /// turns its autoscale back on, the time axis goes back to the latest
+    /// bars at the default zoom.
+    pub fn axis_double_click_reset(mut self, on: AxisInteraction) -> Self {
+        self.axis_double_click_reset = on;
+        self
+    }
+
     /// Custom price formatting for the axis, crosshair and labels.
     pub fn price_formatter(mut self, f: &'a dyn Fn(f64) -> String) -> Self {
         self.price_fmt = Some(f);
@@ -898,19 +1422,27 @@ impl<'a> Chart<'a> {
     /// Hash of everything that goes into the instances besides the view.
     fn content_hash(&self, generation: u64) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (generation, self.volume, self.last_value).hash(&mut h);
+        (generation, self.volume).hash(&mut h);
         (
             std::ptr::from_ref(self.main) as usize,
             self.main.len(),
             self.main.revision(),
         )
             .hash(&mut h);
-        for (pane, scale, s) in self.placed() {
+        for ((pane, scale, s), o) in self.placed().zip(self.placed_opts()) {
             (s.addr(), s.revision(), s.style_debug(), pane, scale).hash(&mut h);
+            // what is lowered: visibility and a last-bar price line
+            let l = o.last_value;
+            (o.visible, l.line, l.source, l.width_px.to_bits(), l.dash).hash(&mut h);
+            l.color.map(|c| c.0).hash(&mut h);
         }
-        // log scales lower in log space
+        let m = self.main_opts;
+        (m.visible, m.last_value.line, m.last_value.source).hash(&mut h);
+        // log scales lower in log space; inverted ones fill areas toward
+        // the other end and anchor markers on the other extreme
         for key in self.scales_in_use() {
-            (key, self.scale_options(key.0, key.1).mode).hash(&mut h);
+            let o = self.scale_options(key.0, key.1);
+            (key, o.mode, o.invert_scale).hash(&mut h);
         }
         if let Some(hm) = self.heatmap {
             let id = (
@@ -985,6 +1517,7 @@ impl<'a> Chart<'a> {
                     let end = n as f64 + style.right_offset;
                     state.cam.x = (end - w, end);
                 }
+                Pending::ResetTime => state.show_last(n, 300),
             }
             state.snap_axes();
         }
@@ -993,11 +1526,30 @@ impl<'a> Chart<'a> {
         let (axis_w, axis_h, gap) = (70.0, 22.0, 4.0);
         let panes = self.pane_count();
         let placed: Vec<(usize, PriceScaleId, &Series<'a>)> = self.placed().collect();
+        let sopts: Vec<SeriesOptions<'a>> = self.placed_opts().collect();
         let scale_keys = self.scales_in_use();
         let axis_visible = |key: (usize, PriceScaleId)| {
             !matches!(key.1, PriceScaleId::Overlay(_))
                 && scale_keys.contains(&key)
                 && self.scale_options(key.0, key.1).visible
+        };
+        // an inverted scale is drawn through a mirrored camera; its range
+        // (`scale_y`) stays sorted
+        let inverted = |key: (usize, PriceScaleId)| self.scale_options(key.0, key.1).invert_scale;
+        // a pane's main price scale: right if shown, else left if shown,
+        // else the scale of its first series (lightweight-charts'
+        // `defaultPriceScale`)
+        let default_scale = |pi: usize| {
+            [PriceScaleId::Right, PriceScaleId::Left]
+                .into_iter()
+                .map(|side| (pi, side))
+                .find(|k| axis_visible(*k))
+                .or_else(|| {
+                    placed
+                        .iter()
+                        .find(|(p, ..)| *p == pi)
+                        .map(|(p, id, _)| (*p, *id))
+                })
         };
         let left_axis = scale_keys
             .iter()
@@ -1057,14 +1609,157 @@ impl<'a> Chart<'a> {
             }
         }
 
-        // --- input: drag = pan, wheel/pinch = zoom at cursor, double-click = reset ---
-        if response.dragged() && !resizing {
-            state.cam.pan_px(response.drag_delta().x as f64 * ppp, 0.0);
+        // --- axes: drag a price axis to scale it, the time axis to zoom;
+        // double-click resets (lightweight-charts' handleScale). The axes
+        // always take their own pointer input, so with the options off a
+        // drag or double-click there does nothing (it never pans the pane).
+        // Pointer positions are in this layer's space.
+        let to_layer = ctx.layer_transform_from_global(ui.layer_id());
+        let local = |p: Pos2| to_layer.map_or(p, |t| t * p);
+        let press = ctx.input(|i| i.pointer.press_origin()).map(local);
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).map(local);
+        if ctx.dragged_id().is_none() {
+            state.axis_drag = None; // the release can happen while we're not shown
+        }
+        let primary = egui::PointerButton::Primary;
+        let mut axis_busy = false;
+        let mut axis_hovered = false;
+        let (drag_on, reset_on) = (self.axis_drag_scale, self.axis_double_click_reset);
+        for (pi, rect) in pane_rects.iter().enumerate() {
+            for (si, side) in [PriceScaleId::Right, PriceScaleId::Left]
+                .into_iter()
+                .enumerate()
+            {
+                let key = (pi, side);
+                if !axis_visible(key) {
+                    continue;
+                }
+                let opts = self.scale_options(pi, side);
+                let xs = match side {
+                    PriceScaleId::Left => full.min.x..=body.min.x,
+                    _ => body.max.x..=full.max.x,
+                };
+                let r = ERect::from_x_y_ranges(xs, rect.y_range());
+                let resp = ui.interact(r, id.with(("price-axis", pi, si)), Sense::click_and_drag());
+                axis_hovered |= resp.hovered();
+                let relative = matches!(
+                    opts.mode,
+                    PriceScaleMode::Percentage | PriceScaleMode::IndexedTo100
+                );
+                let scalable = drag_on.price && !relative;
+                if scalable && (resp.hovered() || resp.dragged()) {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if resp.drag_started_by(primary)
+                    && scalable
+                    && let (Some(o), Some(st)) = (press, state.scales.get(&key))
+                {
+                    state.axis_drag = Some(AxisDrag::Price {
+                        key,
+                        mode: opts.mode,
+                        start: rect.max.y - o.y,
+                        snap: st.y,
+                    });
+                }
+                if resp.dragged() {
+                    axis_busy = true;
+                    if let Some(AxisDrag::Price {
+                        key: k,
+                        mode,
+                        start,
+                        snap,
+                    }) = state.axis_drag
+                        && k == key
+                    {
+                        // the range snapshot is in the units of the mode
+                        // the drag started in
+                        if !scalable || mode != opts.mode {
+                            state.axis_drag = None;
+                        } else if let (Some(p), Some(st)) =
+                            (resp.interact_pointer_pos(), state.scales.get_mut(&key))
+                        {
+                            let m = opts.range_margins();
+                            let h = rect.height();
+                            st.set_manual(drag_scale(snap, m, h, start, rect.max.y - p.y));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    state.axis_drag = None;
+                }
+                if resp.double_clicked() && reset_on.price {
+                    state.reset_price_scale(pi, side);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        // time axis: the strip under the panes
+        let zoom_limits = |w: f64| (10.0f64.min(w), (n as f64 * 1.2).max(10.0).max(w));
+        {
+            let r = ERect::from_min_max(
+                Pos2::new(body.min.x, body.max.y),
+                Pos2::new(body.max.x, full.max.y),
+            );
+            let resp = ui.interact(r, id.with("time-axis"), Sense::click_and_drag());
+            axis_hovered |= resp.hovered();
+            if drag_on.time && (resp.hovered() || resp.dragged()) {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if resp.drag_started_by(primary)
+                && drag_on.time
+                && let Some(o) = press
+            {
+                state.axis_drag = Some(AxisDrag::Time {
+                    start: o.x - price.min.x,
+                    width: state.cam.width(),
+                });
+            }
+            if resp.dragged() {
+                axis_busy = true;
+                if let (Some(AxisDrag::Time { start, width }), Some(p)) =
+                    (state.axis_drag, resp.interact_pointer_pos())
+                {
+                    // bar spacing scales with the distance to the right edge
+                    let w_pt = price.width() as f64;
+                    let a = (w_pt - (p.x - price.min.x) as f64).clamp(0.0, w_pt);
+                    let b = (w_pt - start as f64).clamp(0.0, w_pt);
+                    if a > 0.0 && b > 0.0 {
+                        let (lo, hi) = zoom_limits(width);
+                        let w = (width * b / a).clamp(lo, hi);
+                        state.cam.x = (state.cam.x.1 - w, state.cam.x.1);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                state.axis_drag = None;
+            }
+            if resp.double_clicked() && reset_on.time {
+                state.show_last(n, 300);
+                ctx.request_repaint();
+            }
+        }
+
+        // --- input: drag = pan (vertically too once a scale is manual),
+        // wheel/pinch = zoom at cursor, double-click = reset ---
+        if response.dragged_by(primary) && !resizing && !axis_busy {
+            let d = response.drag_delta();
+            state.cam.pan_px(d.x as f64 * ppp, 0.0);
+            if let Some(pi) = press.and_then(|o| pane_rects.iter().position(|r| r.contains(o)))
+                && let Some(key) = default_scale(pi)
+                && let Some(st) = state.scales.get_mut(&key)
+                && !st.auto
+            {
+                st.set_manual(pan_scale(st.y, d.y, pane_rects[pi].height(), inverted(key)));
+            }
         }
         if response.double_clicked() {
             state.show_last(n, 300);
         }
-        if response.hovered() {
+        // the wheel zooms over the panes and the axes, not while something
+        // (an axis, a separator, another widget) is being dragged
+        if (response.hovered() || axis_hovered) && !axis_busy && !resizing {
             let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
             if scroll.x != 0.0 {
                 state.cam.pan_px(scroll.x as f64 * ppp, 0.0);
@@ -1073,12 +1768,12 @@ impl<'a> Chart<'a> {
             if (factor - 1.0).abs() > 1e-6 {
                 // clamp the resulting width (never turn a zoom-out into a zoom-in)
                 let w = state.cam.width();
-                let min_w = 10.0f64.min(w);
-                let max_w = (n as f64 * 1.2).max(10.0).max(w);
+                let (min_w, max_w) = zoom_limits(w);
                 let factor = (w * factor).clamp(min_w, max_w) / w;
-                let anchor = response
-                    .hover_pos()
-                    .map(|p| (p.x - price.min.x) as f64 * ppp)
+                // around the bar under the pointer (the nearest pane edge
+                // over a price axis)
+                let anchor = pointer
+                    .map(|p| (p.x - price.min.x).clamp(0.0, price.width()) as f64 * ppp)
                     .unwrap_or(state.cam.size_px.0);
                 state.cam.zoom_x_at(factor, anchor);
             }
@@ -1164,13 +1859,26 @@ impl<'a> Chart<'a> {
                 placed
                     .iter()
                     .zip(&maps)
-                    .filter(move |((p, id, _), _)| (*p, *id) == key)
-                    .filter_map(|((.., s), m)| m.map(|m| (*s, m)))
+                    .zip(&sopts)
+                    .filter(move |(((p, id, _), _), _)| (*p, *id) == key)
+                    .filter_map(|(((.., s), m), o)| m.map(|m| (*s, m, o.visible)))
             };
+            // hidden series don't count for the fit (but their units do)
             let mut range = on_key()
-                .filter_map(|(s, m)| s.range(fit.0, fit.1, log).and_then(|r| scale_range(m, r)))
+                .filter(|(.., visible)| *visible)
+                .filter_map(|(s, m, _)| s.range(fit.0, fit.1, log).and_then(|r| scale_range(m, r)))
                 .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
-            if range.is_none() && key == main_key {
+            // main(None) with nothing else on pane 0's right scale: the main
+            // series' data backs the axis
+            let main_backs =
+                key == main_key && self.main_draw.is_none() && on_key().next().is_none();
+            let all_hidden = if main_backs {
+                !self.main_opts.visible
+            } else {
+                // (a drawn main series is one of the series on its scale)
+                on_key().next().is_some() && on_key().all(|(.., v)| !v)
+            };
+            if range.is_none() && main_backs && self.main_opts.visible {
                 range = self
                     .main
                     .price_range(fit.0, fit.1)
@@ -1180,31 +1888,55 @@ impl<'a> Chart<'a> {
             let reference = if key == main_key {
                 Some(main_map)
             } else {
-                on_key().map(|(_, m)| m).next()
+                on_key().map(|(_, m, _)| m).next()
             };
-            let (Some((lo, hi)), Some(reference)) = (range, reference) else {
-                state.scales.remove(&key); // nothing to show: no axis
+            let Some(reference) = reference else {
+                state.drop_scale(key); // nothing on it: no axis
                 continue;
             };
-            let target = fit_with_margins(lo, hi, opts.margins);
-            let eps = (target.1 - target.0) * 1e-4;
+            let target = range.map(|(lo, hi)| fit_with_margins(lo, hi, opts.range_margins()));
+            // a manual range outlives an empty view (its axis stays put), and
+            // so does any range while all its series are hidden (as in
+            // lightweight-charts); an autoscaled scale with nothing in view
+            // has no axis
+            let keep = state
+                .scales
+                .get(&key)
+                .is_some_and(|s| (!s.auto || all_hidden) && s.map.mode == reference.mode);
+            let Some(first) = target.or_else(|| keep.then_some((0.0, 1.0))) else {
+                state.drop_scale(key);
+                continue;
+            };
             let st = state
                 .scales
                 .entry(key)
-                .or_insert_with(|| ScaleState::snapped(target, reference));
-            if st.map.mode != reference.mode {
-                // the springs hold values in the old units: snap
-                *st = ScaleState::snapped(target, reference);
-            } else if st.map != reference {
-                st.rebase(reference);
+                .or_insert_with(|| ScaleState::snapped(first, reference, &opts));
+            if let Some(i) = state.auto_requests.iter().position(|(k, _)| *k == key) {
+                st.auto = state.auto_requests.swap_remove(i).1;
+            } else if let Some(i) = state.kept_auto.iter().position(|k| *k == key) {
+                state.kept_auto.swap_remove(i);
+                st.auto = true;
             }
-            animating |= st.lo.step(target.0, dt, t, eps);
-            animating |= st.hi.step(target.1, dt, t, eps);
-            st.y = if st.hi.x > st.lo.x {
-                (st.lo.x, st.hi.x)
-            } else {
-                target
-            };
+            st.frozen = all_hidden;
+            let overlay = matches!(key.1, PriceScaleId::Overlay(_));
+            animating |= st.update(target, reference, &opts, overlay, dt, t);
+        }
+        // a scale no series uses any more starts afresh when one does again
+        // (lightweight-charts' removeDataSource)
+        let gone: Vec<_> = (state.scales.keys())
+            .filter(|k| !scale_keys.contains(k))
+            .copied()
+            .collect();
+        for k in gone {
+            state.scales.remove(&k);
+            state.auto_requests.retain(|(r, _)| *r != k);
+        }
+        // (scales no longer in use start afresh from their options)
+        state.kept_auto.retain(|k| scale_keys.contains(k));
+        if let Some(AxisDrag::Price { key, .. }) = state.axis_drag
+            && !scale_keys.contains(&key)
+        {
+            state.axis_drag = None;
         }
         if let Some(st) = state.scales.get(&main_key) {
             state.cam.y = st.y;
@@ -1218,10 +1950,12 @@ impl<'a> Chart<'a> {
                 state.scales.get(&key).map(|s| s.y)
             }
         };
+        let main_inv = inverted(main_key);
         state.geom = Geometry {
             price,
             ppp,
             main_map,
+            main_inverted: main_inv,
         };
 
         // --- GPU layers: what each draws, on which pane and scale ---
@@ -1252,9 +1986,29 @@ impl<'a> Chart<'a> {
             (rows_per_px / 0.5).ceil().max(1.0) as usize
         });
         let zoomed_in = state.cam.x_per_px() < 1.0 / 6.0;
+        // curved lines are tessellated by bar spacing (in power-of-two
+        // buckets, so zooming re-lowers only when it crosses one)
+        // (only shown, solid curves are tessellated)
+        let curved = placed.iter().zip(&sopts).any(|((_, _, s), o)| {
+            let (t, dash) = match s {
+                Series::Line(_, st) => (st.line_type, st.dash),
+                Series::Area(_, st) => (st.line.line_type, st.line.dash),
+                Series::Baseline(_, st) => (st.line_type, st.dash),
+                _ => (LineType::Simple, LineDash::Solid),
+            };
+            o.visible && t == LineType::Curved && dash == LineDash::Solid
+        });
+        let curve_steps = if curved && level == 0 {
+            // a hair over the spacing, so pan jitter at a bucket edge
+            // (width changing by an ulp) can't flip the bucket
+            curve_steps_for(state.cam.size_px.0 / state.cam.width() * (1.0 + 1e-9))
+        } else {
+            1
+        };
         let fits = |k: &CacheKey| {
             k.level == level
                 && k.zoomed_in == zoomed_in
+                && k.curve_steps == curve_steps
                 && k.content == content
                 && k.row_step == row_step
                 && vis.0 >= k.window.0
@@ -1262,7 +2016,14 @@ impl<'a> Chart<'a> {
                 && state.layers.len() == specs.len()
                 && state.layers.iter().zip(&specs).all(|(l, (who, p, id, m))| {
                     let inside = match (low_window(*m, (*p, *id)), l.y_window) {
-                        (Some(w), Some(yw)) => w.0 >= yw.0 && w.1 <= yw.1,
+                        // a manual scale zoomed in over 10x since the build:
+                        // rebuild so the f32 origin recentres
+                        (Some(w), Some(yw)) => {
+                            let manual = state.scales.get(&(*p, *id)).is_some_and(|s| !s.auto);
+                            w.0 >= yw.0
+                                && w.1 <= yw.1
+                                && (!manual || (w.1 - w.0) * 30.0 >= yw.1 - yw.0)
+                        }
                         (None, None) => true,
                         _ => false,
                     };
@@ -1302,7 +2063,10 @@ impl<'a> Chart<'a> {
                 let origin = (window.0 as f64, (w.0 + w.1) * 0.5);
                 let lod = Lod {
                     floor: y_window.0,
+                    ceil: y_window.1,
+                    inverted: inverted((pane, scale)),
                     map: map.lowering(),
+                    curve_steps,
                     ..Lod::new(level, window, origin)
                 };
                 let mut inst = Instances::default();
@@ -1343,6 +2107,8 @@ impl<'a> Chart<'a> {
                             }
                         }
                     }
+                    // hidden: built empty, keeping its slot
+                    Who::Series(k) if !sopts[k].visible => {}
                     Who::Series(k) => match placed[k].2 {
                         Series::Candles(x, st) => {
                             candles(x, st, &lod, &mut inst.rects);
@@ -1374,23 +2140,25 @@ impl<'a> Chart<'a> {
                         Series::Histogram(x, st) => histogram(x, st, &lod, &mut inst.rects),
                     },
                     Who::Overlay => {
-                        price_lines(&self.price_lines, &lod, &mut inst.segs);
-                        if self.last_value
-                            && let Some((v, c)) = self.last_point()
-                        {
-                            hline(
-                                v,
-                                c,
-                                1.0,
-                                LineDash::Dotted.pattern(1.0),
-                                &lod,
-                                &mut inst.segs,
-                            );
-                        }
-                        if let Some(m) = self.markers {
-                            markers(self.main, m, &lod, &mut inst.pts, &mut Vec::new());
+                        // the main series' price lines, last-value line
+                        // and markers, over every series
+                        if self.main_opts.visible {
+                            price_lines(&self.price_lines, &lod, &mut inst.segs);
+                            if let Some(s) = &self.main_draw {
+                                last_bar_line(s, &self.main_opts.last_value, &lod, &mut inst.segs);
+                            }
+                            if let Some(m) = self.markers {
+                                markers(self.main, m, &lod, &mut inst.pts, &mut Vec::new());
+                            }
                         }
                     }
+                }
+                // an added series' last-bar price line, over the series
+                if let Who::Series(k) = who
+                    && sopts[k].visible
+                    && !(k == 0 && self.main_draw.is_some())
+                {
+                    last_bar_line(placed[k].2, &sopts[k].last_value, &lod, &mut inst.segs);
                 }
                 layers.push(CachedLayer {
                     who,
@@ -1418,6 +2186,7 @@ impl<'a> Chart<'a> {
                 content,
                 row_step,
                 zoomed_in,
+                curve_steps,
             });
             state.stats.build_ms = now_ms() - t0;
             state.stats.rebuilds += 1;
@@ -1430,7 +2199,8 @@ impl<'a> Chart<'a> {
         // a little left of the screen (`labels_from`); if that lead-in holds
         // many off-screen markers it is skipped, so the per-frame work stays
         // bounded by a few hundred labels.
-        if let Some(m) = self.markers
+        if self.main_opts.visible
+            && let Some(m) = self.markers
             && m.in_range(vis.0, vis.1).len() <= 200
         {
             let lead = labels_from(vis.0, state.cam.width(), slot);
@@ -1439,7 +2209,10 @@ impl<'a> Chart<'a> {
             } else {
                 vis.0 / slot * slot
             };
-            let lod = Lod::new(level, (start, vis.1), (key.window.0 as f64, 0.0));
+            let lod = Lod {
+                inverted: main_inv,
+                ..Lod::new(level, (start, vis.1), (key.window.0 as f64, 0.0))
+            };
             markers(self.main, m, &lod, &mut Vec::new(), &mut marker_labels);
         }
 
@@ -1468,14 +2241,74 @@ impl<'a> Chart<'a> {
         let font = FontId::monospace(11.0);
         let fmt = |p: f64, d: usize| self.fmt_price(p, d);
         let main_mode = main_map.mode;
+        let main_cam = state.cam.invert_y(main_inv);
         let y_of =
-            |p: f64| price.min.y + (state.cam.to_px(0.0, main_map.scale_of(p)).1 / ppp) as f32;
+            |p: f64| price.min.y + (main_cam.to_px(0.0, main_map.scale_of(p)).1 / ppp) as f32;
         let text_of = |v: f64| {
             let y = main_map.scale_of(v);
             let dec = (value_decimals(main_mode, main_y, y) + 1).max(2);
             scale::label(main_mode, y, dec, &fmt)
         };
-        let axis_labels = self.axis_labels(&painter, price, axis_w, &font, &y_of, &text_of);
+        // axis labels: price lines (main pane, right) and last values,
+        // on the side of each series' scale (an overlay scale's go on the
+        // right axis, else the left one)
+        let mut raw: Vec<RawLabel<'_>> = Vec::new();
+        if self.main_opts.visible {
+            for pl in &self.price_lines {
+                let title = (!pl.title.is_empty()).then_some(pl.title.as_str());
+                if pl.axis_label || title.is_some() {
+                    let text = pl.axis_label.then(|| text_of(pl.price));
+                    raw.push((main_key, y_of(pl.price), pl.color, text, title));
+                }
+            }
+        }
+        let label_side = |p: usize, id: PriceScaleId| match id {
+            // no label on an axis that isn't shown
+            PriceScaleId::Right | PriceScaleId::Left => axis_visible((p, id)).then_some(id),
+            PriceScaleId::Overlay(_) => {
+                if self.scale_options(p, PriceScaleId::Right).visible {
+                    Some(PriceScaleId::Right)
+                } else {
+                    (left_axis && self.scale_options(p, PriceScaleId::Left).visible)
+                        .then_some(PriceScaleId::Left)
+                }
+            }
+        };
+        // the label shows the last value in view (lightweight-charts')
+        let last_in_view = vis.1.saturating_sub(1);
+        for (k, ((p, id, s), o)) in placed.iter().zip(&sopts).enumerate() {
+            let lv = o.last_value;
+            let titled = !o.title.is_empty();
+            if !o.visible || !(lv.label || titled) {
+                continue;
+            }
+            let (Some(m), Some(side), Some(y)) = (maps[k], label_side(*p, *id), scale_y((*p, *id)))
+            else {
+                continue;
+            };
+            // like lightweight-charts: nothing for a series with no data
+            // from the left edge of the view on
+            let Some((v, c)) = s
+                .first_value(vis.0)
+                .and_then(|_| last_value_at(s, &lv, last_in_view))
+            else {
+                continue;
+            };
+            let sv = m.scale_of(v);
+            if !sv.is_finite() {
+                continue;
+            }
+            let rect = pane_rects[*p];
+            let cam = Camera2D::new(state.cam.x, y, size_px(rect)).invert_y(inverted((*p, *id)));
+            let sy = rect.min.y + (cam.to_px(0.0, sv).1 / ppp) as f32;
+            let text = lv.label.then(|| {
+                let dec = (value_decimals(m.mode, y, sv) + 1).max(2);
+                scale::label(m.mode, sv, dec, &fmt)
+            });
+            let title = (!o.title.is_empty()).then_some(o.title);
+            raw.push(((*p, side), sy, c, text, title));
+        }
+        let axis_labels = self.axis_labels(&painter, &pane_rects, body, full, axis_w, &font, raw);
         for (pi, rect) in pane_rects.iter().enumerate() {
             for side in [PriceScaleId::Right, PriceScaleId::Left] {
                 let key = (pi, side);
@@ -1484,7 +2317,7 @@ impl<'a> Chart<'a> {
                 }
                 let mode = self.scale_options(pi, side).mode;
                 let Some(y) = scale_y(key) else { continue };
-                let cam = Camera2D::new(state.cam.x, y, size_px(*rect));
+                let cam = Camera2D::new(state.cam.x, y, size_px(*rect)).invert_y(inverted(key));
                 let count = ((rect.height() / 40.0) as usize).clamp(2, 8);
                 // grid from the right scale, or the left one if there is none
                 let grid = side == PriceScaleId::Right || !axis_visible((pi, PriceScaleId::Right));
@@ -1504,12 +2337,12 @@ impl<'a> Chart<'a> {
                     if (prev - sy).abs() < font.size + 4.0
                         || (pi > 0 && sy - half < rect.min.y)
                         || (pi + 1 < panes && sy + half > rect.max.y)
-                        || (key == main_key
-                            && axis_labels.iter().any(|l| {
-                                l.text.is_some()
-                                    && sy + half > l.rect.min.y
-                                    && sy - half < l.rect.max.y
-                            }))
+                        || axis_labels.iter().any(|l| {
+                            l.group == key
+                                && l.text.is_some()
+                                && sy + half > l.rect.min.y
+                                && sy - half < l.rect.max.y
+                        })
                     {
                         continue;
                     }
@@ -1557,19 +2390,101 @@ impl<'a> Chart<'a> {
             painter.hline(body.x_range(), vol.min.y - gap * 0.5, (1.0, style.grid));
         }
 
+        // --- price lines following the last bar in view: they move while
+        // panning, so each is a tiny layer of its own, uploaded again only
+        // when the value it shows changes ---
+        let mut live = Vec::new();
+        for (k, ((_, _, s), o)) in placed.iter().zip(&sopts).enumerate() {
+            let lv = o.last_value;
+            if !(o.visible && lv.line && lv.source == PriceLineSource::LastVisible) {
+                continue;
+            }
+            let (Some(layer), Some(m)) = (
+                state.layers.iter().find(|l| l.who == Who::Series(k)),
+                maps[k],
+            ) else {
+                continue;
+            };
+            let Some((v, c)) = s
+                .first_value(vis.0)
+                .and_then(|_| last_value_at(s, &lv, last_in_view))
+            else {
+                continue;
+            };
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let log = matches!(m.lowering(), PriceMap::Log);
+            (v.to_bits(), c.0, lv.width_px.to_bits(), lv.dash, key.window).hash(&mut h);
+            (layer.origin.0.to_bits(), layer.origin.1.to_bits(), log).hash(&mut h);
+            let hash = h.finish();
+            match state.live.iter().find(|e| e.0 == k && e.1 == hash) {
+                Some(e) => live.push(e.clone()),
+                None => {
+                    let lod = Lod {
+                        map: m.lowering(),
+                        ..Lod::new(level, key.window, layer.origin)
+                    };
+                    let mut inst = Instances::default();
+                    hline(
+                        v,
+                        c,
+                        lv.width_px,
+                        lv.dash.pattern(lv.width_px),
+                        &lod,
+                        &mut inst.segs,
+                    );
+                    let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
+                    live.push((k, hash, Arc::new(inst), stamp));
+                }
+            }
+        }
+        state.live = live;
+
         // --- GPU panes: every layer with the transform of its scale ---
         for (pi, rect) in pane_rects.iter().enumerate() {
-            let layers: Vec<(u16, Arc<Instances>, GpuTransform)> = state
-                .layers
-                .iter()
-                .zip(&specs)
-                .filter(|(l, _)| l.pane == pi)
-                .filter_map(|(l, (_, p, id, m))| {
-                    let cam =
-                        Camera2D::new(state.cam.x, low_window(*m, (*p, *id))?, size_px(*rect));
-                    Some((l.slot, l.inst.clone(), cam.gpu_transform(l.origin)))
-                })
-                .collect();
+            let mut layers: Vec<(u16, Arc<Instances>, GpuTransform, u64)> = Vec::new();
+            for (l, (who, p, id, m)) in state.layers.iter().zip(&specs) {
+                if l.pane != pi {
+                    continue;
+                }
+                if let Who::Series(k) = who
+                    && !sopts[*k].visible
+                {
+                    continue; // hidden: nothing to draw
+                }
+                let Some(w) = low_window(*m, (*p, *id)) else {
+                    continue;
+                };
+                let cam =
+                    Camera2D::new(state.cam.x, w, size_px(*rect)).invert_y(inverted((*p, *id)));
+                let t = cam.gpu_transform(l.origin);
+                layers.push((l.slot, l.inst.clone(), t, state.stamp));
+                // a live price line goes over its series; the main series'
+                // over everything, like its last-bar line (the overlay layer)
+                let main_k = self.main_draw.is_some().then_some(0);
+                let live_k = match who {
+                    Who::Series(k) if Some(*k) != main_k => Some(*k),
+                    Who::Overlay => main_k,
+                    _ => None,
+                };
+                if let Some(k) = live_k
+                    && let Some((.., inst, stamp)) = state.live.iter().find(|e| e.0 == k)
+                {
+                    let t = match who {
+                        // the main series' layer may have another origin
+                        Who::Overlay => (state.layers.iter().zip(&specs))
+                            .find(|(l, _)| l.who == Who::Series(k))
+                            .and_then(|(l, (_, p, id, m))| {
+                                let w = low_window(*m, (*p, *id))?;
+                                let cam = Camera2D::new(state.cam.x, w, size_px(*rect))
+                                    .invert_y(inverted((*p, *id)));
+                                Some(cam.gpu_transform(l.origin))
+                            })
+                            .unwrap_or(t),
+                        _ => t,
+                    };
+                    layers.push((0x8000 | k as u16, inst.clone(), t, *stamp));
+                }
+            }
             if layers.is_empty() {
                 continue;
             }
@@ -1578,7 +2493,6 @@ impl<'a> Chart<'a> {
                 PaneCallback {
                     id: id.with(("pane", pi)),
                     layers,
-                    stamp: state.stamp,
                     rect: *rect,
                 },
             ));
@@ -1593,8 +2507,8 @@ impl<'a> Chart<'a> {
                         0,
                         state.vol_layer.clone(),
                         vcam.gpu_transform((key.window.0 as f64, 0.0)),
+                        state.stamp,
                     )],
-                    stamp: state.stamp,
                     rect: vol,
                 },
             ));
@@ -1636,85 +2550,273 @@ impl<'a> Chart<'a> {
                 pane_painter.text(pos, anchor, l.text, label_font.clone(), to_color32(l.color));
             }
         }
-        // axis labels (price lines + last value) and price-line titles, which
-        // sit in the pane next to their axis label like lightweight-charts'
+        // axis labels (price lines and last values) and their titles, which
+        // sit in the pane next to their axis like lightweight-charts'
         for l in axis_labels {
-            let fill = to_color32(l.color);
+            let fg = crosshair::contrast_text(l.fill, style.label_text);
+            let pane = pane_rects[l.group.0];
+            // a label never runs into a neighbouring pane's rows (the axis
+            // column included)
+            let pi = l.group.0;
+            let top = if pi > 0 { pane.min.y } else { full.min.y };
+            let bottom = if pi + 1 < pane_rects.len() {
+                pane.max.y
+            } else {
+                full.max.y
+            };
+            let rows = painter.with_clip_rect(ERect::from_x_y_ranges(full.x_range(), top..=bottom));
             if let Some(title) = l.title {
                 let w = title.size().x + 10.0;
-                let r = ERect::from_min_max(
-                    Pos2::new(price.max.x - w, l.rect.min.y),
-                    Pos2::new(price.max.x, l.rect.max.y),
-                );
-                painter.rect_filled(r, 2.0, fill);
-                painter.galley(
-                    Pos2::new(r.min.x + 5.0, r.min.y + 2.0),
-                    title,
-                    style.label_text,
-                );
+                let xs = match l.group.1 {
+                    PriceScaleId::Left => pane.min.x..=pane.min.x + w,
+                    _ => pane.max.x - w..=pane.max.x,
+                };
+                let r = ERect::from_x_y_ranges(xs, l.rect.y_range());
+                let in_pane = painter.with_clip_rect(pane);
+                in_pane.rect_filled(r, 2.0, l.fill);
+                in_pane.galley(Pos2::new(r.min.x + 5.0, r.min.y + 2.0), title, fg);
             }
             if let Some(text) = l.text {
-                painter.rect_filled(l.rect, 2.0, fill);
-                painter.galley(
-                    Pos2::new(l.rect.min.x + 5.0, l.rect.min.y + 2.0),
-                    text,
-                    style.label_text,
-                );
+                rows.rect_filled(l.rect, 2.0, l.fill);
+                let x = match l.group.1 {
+                    // right-aligned on a left axis
+                    PriceScaleId::Left => l.rect.max.x - 5.0 - text.size().x,
+                    _ => l.rect.min.x + 5.0,
+                };
+                rows.galley(Pos2::new(x, l.rect.min.y + 2.0), text, fg);
             }
         }
 
         // --- crosshair, OHLC readout, events ---
+        let ch = self.crosshair;
         let mut hovered = None;
         if let Some(p) = response.hover_pos().filter(|p| body.contains(*p)) {
-            painter.hline(body.x_range(), p.y, (1.0, style.crosshair));
-            painter.vline(p.x, body.y_range(), (1.0, style.crosshair));
             let dx = state.cam.from_px((p.x - price.min.x) as f64 * ppp, 0.0).0;
             let pane = pane_rects.iter().position(|r| r.contains(p));
-            let mut hit_price = None;
-            if let Some(pi) = pane {
+            let bar = (dx >= 0.0 && (dx as usize) < n).then_some(dx as usize);
+            let to_x = |logical: f64| price.min.x + (state.cam.to_px(logical, 0.0).0 / ppp) as f32;
+            // the camera of a scale over its pane
+            let scale_cam = |key: (usize, PriceScaleId)| {
+                let y = scale_y(key)?;
+                let rect = pane_rects[key.0];
+                Some(Camera2D::new(state.cam.x, y, size_px(rect)).invert_y(inverted(key)))
+            };
+            // x: the centre of the bar (slot) under the pointer (also when
+            // series markers are drawn, which sit there), or the pointer
+            let cx = if ch.snap_to_bars || ch.series_markers {
+                let sl = slot as f64;
+                to_x((dx / sl).floor() * sl + sl * 0.5)
+            } else {
+                p.x
+            };
+            // y: the pointer, or the nearest value of a series in the pane
+            // (magnet; lightweight-charts snaps in Hidden mode too)
+            let mut cy = p.y;
+            if ch.mode != CrosshairMode::Normal
+                && let (Some(pi), Some(i)) = (pane, bar)
+            {
                 let rect = pane_rects[pi];
-                for side in [PriceScaleId::Right, PriceScaleId::Left] {
-                    let key = (pi, side);
-                    let Some(y) = scale_keys.contains(&key).then(|| scale_y(key)).flatten() else {
+                let mut ys: Vec<f32> = Vec::new();
+                for (k, ((pp, id, s), o)) in placed.iter().zip(&sopts).enumerate() {
+                    if *pp != pi || matches!(id, PriceScaleId::Overlay(_)) || !o.visible {
+                        continue;
+                    }
+                    let (Some(m), Some(cam)) = (maps[k], scale_cam((*pp, *id))) else {
                         continue;
                     };
-                    let cam = Camera2D::new(state.cam.x, y, size_px(rect));
-                    let v = cam.from_px(0.0, (p.y - rect.min.y) as f64 * ppp).1;
-                    // the price under the pointer, from the first series on
-                    // the pane's main scale (right, else left)
-                    if hit_price.is_none() {
-                        let map = if key == main_key {
-                            Some(main_map)
-                        } else {
-                            placed
-                                .iter()
-                                .zip(&maps)
-                                .find(|((pp, id, _), m)| (*pp, *id) == key && m.is_some())
-                                .and_then(|(_, m)| *m)
-                        };
-                        hit_price = map.map(|m| m.price_of(v));
+                    let Some((.., vals, close)) = s.slot_values(level, i) else {
+                        continue;
+                    };
+                    let all = [close];
+                    let vs: &[f64] = if ch.mode == CrosshairMode::MagnetOhlc {
+                        &vals
+                    } else {
+                        &all
+                    };
+                    for v in vs {
+                        let sy = rect.min.y + (cam.to_px(0.0, m.scale_of(*v)).1 / ppp) as f32;
+                        ys.push(sy);
                     }
-                    if !axis_visible(key) {
+                }
+                cy = crosshair::magnet(p.y, ys);
+            }
+            let shown = ch.mode != CrosshairMode::Hidden;
+            let draw_line = |a: Pos2, b: Pos2, l: &CrosshairLine| {
+                let stroke = egui::Stroke::new(l.width, l.color.unwrap_or(style.crosshair));
+                if l.dash == LineDash::Solid {
+                    painter.line_segment([a, b], stroke);
+                } else {
+                    let [on, off] = l.dash.pattern(l.width);
+                    painter.extend(egui::Shape::dashed_line(&[a, b], stroke, on, off));
+                }
+            };
+            // the horizontal line only in its pane (where it can be)
+            let hrect = pane.map_or(body, |pi| pane_rects[pi]);
+            if shown && ch.horz_line.visible && (hrect.min.y..=hrect.max.y).contains(&cy) {
+                if ch.horz_line == CrosshairLine::default() {
+                    painter.hline(body.x_range(), cy, (1.0, style.crosshair));
+                } else {
+                    draw_line(
+                        Pos2::new(body.min.x, cy),
+                        Pos2::new(body.max.x, cy),
+                        &ch.horz_line,
+                    );
+                }
+            }
+            // a bar cut by the pane's edge has its centre outside: the line
+            // then isn't drawn (it would cross the axis)
+            if shown && ch.vert_line.visible && (body.min.x..=body.max.x).contains(&cx) {
+                if ch.vert_line == CrosshairOptions::default().vert_line {
+                    painter.vline(cx, body.y_range(), (1.0, style.crosshair));
+                } else {
+                    draw_line(
+                        Pos2::new(cx, body.min.y),
+                        Pos2::new(cx, body.max.y),
+                        &ch.vert_line,
+                    );
+                }
+            }
+            // a label box (lightweight-charts' look) or plain text
+            let axis_text = |pos: Pos2, align: Align2, text: String, bg: Option<Color32>| match bg {
+                None => {
+                    painter.text(pos, align, text, font.clone(), style.text);
+                }
+                Some(bg) => {
+                    // opaque, like lightweight-charts' label colours
+                    let [r, g, b, _] = bg.to_srgba_unmultiplied();
+                    let bg = Color32::from_rgb(r, g, b);
+                    let fg = crosshair::contrast_text(bg, style.label_text);
+                    let g = painter.layout_no_wrap(text, font.clone(), fg);
+                    let r = align
+                        .anchor_size(pos, g.size())
+                        .expand2(egui::vec2(4.0, 2.0));
+                    painter.rect_filled(r, 2.0, bg);
+                    painter.galley(r.min + egui::vec2(4.0, 2.0), g, fg);
+                }
+            };
+            let mut hit_price = None;
+            let mut cross_price = None;
+            if let Some(pi) = pane {
+                let rect = pane_rects[pi];
+                // the price under the pointer (and the crosshair) on the
+                // pane's main scale: its first series' units
+                if let Some(key) = default_scale(pi)
+                    && let Some(cam) = scale_cam(key)
+                {
+                    let map = if key == main_key {
+                        Some(main_map)
+                    } else {
+                        placed
+                            .iter()
+                            .zip(&maps)
+                            .find(|((pp, id, _), m)| (*pp, *id) == key && m.is_some())
+                            .and_then(|(_, m)| *m)
+                    };
+                    let at = |y: f32| cam.from_px(0.0, (y - rect.min.y) as f64 * ppp).1;
+                    hit_price = map.map(|m| m.price_of(at(p.y)));
+                    cross_price = map.map(|m| m.price_of(at(cy)));
+                }
+                let in_pane = (rect.min.y..=rect.max.y).contains(&cy);
+                for side in [PriceScaleId::Right, PriceScaleId::Left] {
+                    let key = (pi, side);
+                    if !(shown && in_pane && ch.horz_line.label_visible && axis_visible(key)) {
                         continue;
                     }
+                    let (Some(y), Some(cam)) = (scale_y(key), scale_cam(key)) else {
+                        continue;
+                    };
+                    let v = cam.from_px(0.0, (cy - rect.min.y) as f64 * ppp).1;
                     let mode = self.scale_options(pi, side).mode;
                     let (x, align) = match side {
                         PriceScaleId::Left => (body.min.x - 6.0, Align2::RIGHT_CENTER),
                         _ => (body.max.x + 6.0, Align2::LEFT_CENTER),
                     };
-                    painter.text(
-                        Pos2::new(x, p.y),
-                        align,
-                        scale::label(mode, v, value_decimals(mode, y, v) + 1, &fmt),
-                        font.clone(),
-                        style.text,
-                    );
+                    let text = scale::label(mode, v, value_decimals(mode, y, v) + 1, &fmt);
+                    match ch.horz_line.label_background {
+                        // a box across the axis column, like the axis labels
+                        // (and over them)
+                        Some(bg) => {
+                            let [r, g, b, _] = bg.to_srgba_unmultiplied();
+                            let bg = Color32::from_rgb(r, g, b);
+                            let fg = crosshair::contrast_text(bg, style.label_text);
+                            let h = font.size + 6.0;
+                            let xs = match side {
+                                PriceScaleId::Left => full.min.x + 1.0..=body.min.x - 1.0,
+                                _ => body.max.x + 1.0..=full.max.x - 1.0,
+                            };
+                            let r = ERect::from_x_y_ranges(xs, cy - h / 2.0..=cy + h / 2.0);
+                            let rows = painter.with_clip_rect(ERect::from_x_y_ranges(
+                                full.x_range(),
+                                rect.y_range(),
+                            ));
+                            rows.rect_filled(r, 2.0, bg);
+                            let g = painter.layout_no_wrap(text, font.clone(), fg);
+                            let tx = match side {
+                                PriceScaleId::Left => r.max.x - 5.0 - g.size().x,
+                                _ => r.min.x + 5.0,
+                            };
+                            rows.galley(Pos2::new(tx, r.min.y + 2.0), g, fg);
+                        }
+                        None => axis_text(Pos2::new(x, cy), align, text, None),
+                    }
                 }
             }
-            if dx >= 0.0 && (dx as usize) < n {
+            if let Some(i) = bar {
                 let lvl = self.main.pyramid().level(level);
-                let si = ((dx as usize) / slot).min(lvl.len() - 1);
+                let si = (i / slot).min(lvl.len() - 1);
                 let b = lvl[si];
+                if shown && ch.vert_line.label_visible {
+                    // under the line, kept inside the time axis
+                    let text = self.fmt_time(b.time);
+                    let w = painter
+                        .layout_no_wrap(text.clone(), font.clone(), style.text)
+                        .size()
+                        .x;
+                    let pad = if ch.vert_line.label_background.is_some() {
+                        4.0
+                    } else {
+                        0.0
+                    };
+                    let half = w * 0.5 + pad;
+                    let x = if body.width() > 2.0 * half {
+                        cx.clamp(body.min.x + half, body.max.x - half)
+                    } else {
+                        cx
+                    };
+                    axis_text(
+                        Pos2::new(x, body.max.y + 4.0),
+                        Align2::CENTER_TOP,
+                        text,
+                        ch.vert_line.label_background,
+                    );
+                }
+                // dots where the vertical line crosses line-type series
+                if shown && ch.series_markers {
+                    for (k, ((pp, id, s), o)) in placed.iter().zip(&sopts).enumerate() {
+                        let mk = o.crosshair_marker;
+                        let line_like = matches!(
+                            s,
+                            Series::Line(..) | Series::Area(..) | Series::Baseline(..)
+                        );
+                        if !(o.visible && mk.visible && line_like) {
+                            continue;
+                        }
+                        let (Some(m), Some(cam)) = (maps[k], scale_cam((*pp, *id))) else {
+                            continue;
+                        };
+                        let Some((start, x, _, v)) = s.slot_values(level, i) else {
+                            continue;
+                        };
+                        let rect = pane_rects[*pp];
+                        let sy = rect.min.y + (cam.to_px(0.0, m.scale_of(v)).1 / ppp) as f32;
+                        let at = Pos2::new(to_x(x), sy);
+                        let fill = to_color32(mk.background_color.unwrap_or(s.bar_color(start, v)));
+                        let ring = mk.border_color.map_or(style.background, to_color32);
+                        let clip = painter.with_clip_rect(rect);
+                        clip.circle_filled(at, mk.radius + mk.border_width, ring);
+                        clip.circle_filled(at, mk.radius, fill);
+                    }
+                }
                 let d = (scale_decimals(PriceScaleMode::Normal, main_low_prices(main_map, main_y))
                     + 1)
                 .max(2);
@@ -1739,6 +2841,7 @@ impl<'a> Chart<'a> {
                     bar: b,
                     pane,
                     price: hit_price,
+                    crosshair_price: cross_price,
                     bars_per_candle: slot,
                 });
             }
@@ -1752,53 +2855,65 @@ impl<'a> Chart<'a> {
         }
     }
 
-    /// Price-axis labels (price lines and the last value) laid out top to
-    /// bottom and stacked so they never overlap. Prices keep at least 2
-    /// decimals even when ticks are whole numbers.
+    /// Price-axis labels laid out top to bottom in each group (pane and
+    /// side) and stacked so they never overlap; labels whose point is
+    /// outside their pane are dropped. Prices keep at least 2 decimals even
+    /// when ticks are whole numbers.
+    #[allow(clippy::too_many_arguments)]
     fn axis_labels(
         &self,
         painter: &egui::Painter,
-        price: ERect,
+        panes: &[ERect],
+        body: ERect,
+        full: ERect,
         axis_w: f32,
         font: &FontId,
-        y_of: &dyn Fn(f64) -> f32,
-        text_of: &dyn Fn(f64) -> String,
+        mut raw: Vec<RawLabel<'_>>,
     ) -> Vec<AxisLabel> {
-        let inside = |y: f32| (price.min.y..=price.max.y).contains(&y);
-        let mut raw: Vec<(f32, Rgba, Option<String>, Option<String>)> = Vec::new();
-        for pl in &self.price_lines {
-            let y = y_of(pl.price);
-            let title = (!pl.title.is_empty()).then(|| pl.title.clone());
-            if inside(y) && (pl.axis_label || title.is_some()) {
-                let text = pl.axis_label.then(|| text_of(pl.price));
-                raw.push((y, pl.color, text, title));
-            }
-        }
-        if self.last_value
-            && let Some((v, c)) = self.last_point()
-        {
-            let y = y_of(v);
-            if inside(y) {
-                raw.push((y, c, Some(text_of(v)), None));
-            }
-        }
-        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        raw.retain(|(g, y, ..)| (panes[g.0].min.y..=panes[g.0].max.y).contains(y));
+        let order = |g: (usize, PriceScaleId)| (g.0, g.1 == PriceScaleId::Left);
+        raw.sort_by(|a, b| order(a.0).cmp(&order(b.0)).then(a.1.total_cmp(&b.1)));
         let h = font.size + 6.0;
-        let mut next_free = f32::NEG_INFINITY;
+        // tops: stacked down from each label's point, kept inside the pane;
+        // a group running past the pane's bottom moves up as a whole (as far
+        // as its top allows), like lightweight-charts' label overlap fix
+        let mut tops = vec![0.0f32; raw.len()];
+        let mut i = 0;
+        while i < raw.len() {
+            let g = raw[i].0;
+            let pane = panes[g.0];
+            let end = i + raw[i..].iter().take_while(|r| r.0 == g).count();
+            let mut next_free = pane.min.y;
+            for k in i..end {
+                tops[k] = (raw[k].1 - h / 2.0).max(next_free);
+                next_free = tops[k] + h + 1.0;
+            }
+            let over = tops[end - 1] + h - pane.max.y;
+            let room = tops[i] - pane.min.y;
+            let up = over.min(room);
+            if up > 0.0 {
+                for t in &mut tops[i..end] {
+                    *t -= up;
+                }
+            }
+            i = end;
+        }
         raw.into_iter()
-            .map(|(y, color, text, title)| {
-                let top = (y - h / 2.0).max(next_free);
-                next_free = top + h + 1.0;
-                let lay =
-                    |t: String| painter.layout_no_wrap(t, font.clone(), self.style.label_text);
+            .zip(tops)
+            .map(|((g, _, color, text, title), top)| {
+                let fill = to_color32(color.with_alpha(255));
+                let fg = crosshair::contrast_text(fill, self.style.label_text);
+                let lay = |t: String| painter.layout_no_wrap(t, font.clone(), fg);
+                let x = match g.1 {
+                    PriceScaleId::Left => full.min.x + 1.0,
+                    _ => body.max.x + 1.0,
+                };
                 AxisLabel {
-                    rect: ERect::from_min_size(
-                        Pos2::new(price.max.x + 1.0, top),
-                        egui::vec2(axis_w - 2.0, h),
-                    ),
-                    color,
+                    group: g,
+                    rect: ERect::from_min_size(Pos2::new(x, top), egui::vec2(axis_w - 2.0, h)),
+                    fill,
                     text: text.map(lay),
-                    title: title.map(lay),
+                    title: title.map(|t| lay(t.to_string())),
                 }
             })
             .collect()
@@ -1816,35 +2931,24 @@ impl<'a> Chart<'a> {
             _ => CandleStyle::default(),
         }
     }
+}
 
-    /// Last value and colour of the main series as drawn (`None` if hidden).
-    fn last_point(&self) -> Option<(f64, Rgba)> {
-        let b = *self.main.bars().last()?;
-        let cs = self.candle_style();
-        let last_of = |l: &LineSeries| l.len().checked_sub(1).and_then(|i| l.value(i));
-        match self.main_draw.as_ref()? {
-            Series::Candles(..) | Series::Bars(..) => {
-                Some((b.close, if b.close >= b.open { cs.up } else { cs.down }))
-            }
-            Series::Line(l, st) => Some((last_of(l)?, st.color)),
-            Series::Area(l, st) => Some((last_of(l)?, st.line.color)),
-            Series::Baseline(l, st) => {
-                let v = last_of(l)?;
-                Some((
-                    v,
-                    if v >= st.base_value {
-                        st.top_line
-                    } else {
-                        st.bottom_line
-                    },
-                ))
-            }
-            Series::Histogram(h, st) => {
-                let i = h.len().checked_sub(1)?;
-                Some((h.value(i)?, h.color_at(i).unwrap_or(st.color)))
-            }
-        }
-        .filter(|(v, _)| v.is_finite())
+/// Value and colour of a series' last value at bar `i` or before (the
+/// colour of that bar unless `lv` sets one).
+fn last_value_at(s: &Series, lv: &LastValue, i: usize) -> Option<(f64, Rgba)> {
+    let (k, v) = s.last_value_at_or_before(i)?;
+    Some((v, lv.color.unwrap_or_else(|| s.bar_color(k, v))))
+}
+
+/// A series' price line at its latest value, when it follows the last bar
+/// (one that follows the last visible bar changes while panning, so it is
+/// drawn per frame instead).
+fn last_bar_line(s: &Series, lv: &LastValue, lod: &Lod, out: &mut Vec<Segment>) {
+    if lv.line
+        && lv.source == PriceLineSource::LastBar
+        && let Some((v, c)) = last_value_at(s, lv, usize::MAX)
+    {
+        hline(v, c, lv.width_px, lv.dash.pattern(lv.width_px), lod, out);
     }
 }
 
@@ -1956,8 +3060,8 @@ fn now_ms() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChartState, ERect, Geometry, Pos2, PriceScaleMode, ScaleState, Series, SeriesMap, Spring,
-        labels_from, scale_range, stack_panes,
+        ChartState, ERect, Geometry, Pos2, PriceScaleMode, PriceScaleOptions, ScaleState, Series,
+        SeriesMap, Spring, labels_from, scale_range, stack_panes,
     };
     use luxel_finance::{HistogramSeries, HistogramStyle, LineSeries, LineStyle};
 
@@ -1984,7 +3088,7 @@ mod tests {
         // the base to 110: the springs follow so a price keeps its height
         let old = SeriesMap::new(PriceScaleMode::Percentage, 100.0);
         let new = SeriesMap::new(PriceScaleMode::Percentage, 110.0);
-        let mut st = ScaleState::snapped((-5.0, 15.0), old);
+        let mut st = ScaleState::snapped((-5.0, 15.0), old, &PriceScaleOptions::default());
         st.lo.v = 1.0;
         st.rebase(new);
         let frac = |m: SeriesMap, lo: f64, hi: f64, p: f64| (m.scale_of(p) - lo) / (hi - lo);
@@ -1992,6 +3096,149 @@ mod tests {
         let after = frac(new, st.lo.x, st.hi.x, 104.0);
         assert!((before - after).abs() < 1e-12);
         assert!((st.lo.v - 100.0 / 110.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn autoscale_follows_the_option_and_manual_ranges_hold() {
+        let map = SeriesMap::new(PriceScaleMode::Normal, 1.0);
+        let auto = PriceScaleOptions::default();
+        let manual = auto.auto_scale(false);
+        let step = |st: &mut ScaleState, target, o: &PriceScaleOptions| {
+            st.update(Some(target), map, o, false, 1.0, 0.0)
+        };
+        // created with autoscale off: fitted once, then stays put
+        let mut st = ScaleState::snapped((0.0, 10.0), map, &manual);
+        assert!(!st.auto);
+        step(&mut st, (5.0, 20.0), &manual);
+        assert_eq!(st.y, (0.0, 10.0));
+        // turning the option on fits again
+        step(&mut st, (5.0, 20.0), &auto);
+        assert!(st.auto);
+        assert_eq!(st.y, (5.0, 20.0));
+        // a drag turns it off although the option stays on
+        st.set_manual((6.0, 9.0));
+        step(&mut st, (5.0, 20.0), &auto);
+        assert!(!st.auto);
+        assert_eq!(st.y, (6.0, 9.0));
+        // an unchanged range (a click on the axis) leaves autoscale alone
+        let mut st2 = ScaleState::snapped((0.0, 10.0), map, &auto);
+        st2.set_manual((0.0, 10.0));
+        assert!(st2.auto);
+        // overlay scales always autoscale
+        st.update(Some((5.0, 20.0)), map, &auto, true, 1.0, 0.0);
+        assert!(st.auto);
+        assert_eq!(st.y, (5.0, 20.0));
+        // nothing in view: a manual range is kept
+        let mut st3 = ScaleState::snapped((0.0, 10.0), map, &manual);
+        st3.update(None, map, &manual, false, 1.0, 0.0);
+        assert_eq!(st3.y, (0.0, 10.0));
+    }
+
+    #[test]
+    fn mode_changes_refit_and_relative_modes_autoscale() {
+        let normal = SeriesMap::new(PriceScaleMode::Normal, 1.0);
+        let log = SeriesMap::new(PriceScaleMode::Logarithmic, 1.0);
+        let pct = SeriesMap::new(PriceScaleMode::Percentage, 50.0);
+        let manual = PriceScaleOptions::default().auto_scale(false);
+        let mut st = ScaleState::snapped((0.0, 10.0), normal, &PriceScaleOptions::default());
+        st.set_manual((2.0, 3.0));
+        // Normal -> Log on a manual scale: refit once, still manual
+        st.update(Some((1.0, 2.0)), log, &manual, false, 1.0, 0.0);
+        assert_eq!(st.y, (1.0, 2.0));
+        assert!(!st.auto);
+        // -> Percentage: autoscale again
+        st.update(Some((-1.0, 1.0)), pct, &manual, false, 1.0, 0.0);
+        assert!(st.auto);
+    }
+
+    #[test]
+    fn toggling_inversion_snaps_an_autoscaled_range() {
+        let map = SeriesMap::new(PriceScaleMode::Normal, 1.0);
+        let o = PriceScaleOptions::default();
+        let mut st = ScaleState::snapped((0.0, 10.0), map, &o);
+        // slow springs: without a snap the new target would animate
+        let anim = st.update(
+            Some((1.0, 12.0)),
+            map,
+            &o.invert_scale(true),
+            false,
+            0.001,
+            10.0,
+        );
+        assert!(st.inverted && !anim);
+        assert_eq!(st.y, (1.0, 12.0));
+        // a manual range survives the flip
+        st.set_manual((3.0, 4.0));
+        st.update(Some((1.0, 12.0)), map, &o, false, 0.001, 10.0);
+        assert_eq!(st.y, (3.0, 4.0));
+    }
+
+    #[test]
+    fn inverting_a_manual_scale_keeps_the_data_window_inside_the_margins() {
+        let map = SeriesMap::new(PriceScaleMode::Normal, 1.0);
+        let o = PriceScaleOptions::default()
+            .margins(0.2, 0.1)
+            .auto_scale(false);
+        let mut st = ScaleState::snapped((0.0, 100.0), map, &o);
+        // inner low (10) sits 0.1 of the pane above the bottom; inverted it
+        // must sit 0.2 of the pane below the top (the top margin)
+        st.update(None, map, &o.invert_scale(true), false, 1.0, 0.0);
+        assert!(
+            (st.y.0 + 10.0).abs() < 1e-5 && (st.y.1 - 90.0).abs() < 1e-5,
+            "{:?}",
+            st.y
+        );
+        st.update(None, map, &o, false, 1.0, 0.0);
+        assert!(
+            st.y.0.abs() < 1e-5 && (st.y.1 - 100.0).abs() < 1e-5,
+            "{:?}",
+            st.y
+        );
+    }
+
+    #[test]
+    fn last_value_looks_back_over_nan_runs() {
+        let mut v = vec![1.0, 2.0];
+        v.extend(std::iter::repeat_n(f64::NAN, 10_000));
+        let l = LineSeries::new(&v);
+        let s = Series::Line(&l, LineStyle::default());
+        assert_eq!(s.last_value_at_or_before(usize::MAX), Some((1, 2.0)));
+        assert_eq!(s.last_value_at_or_before(0), Some((0, 1.0)));
+        assert_eq!(s.last_value_at_or_before(5_000), Some((1, 2.0)));
+        let empty = LineSeries::new(&[f64::NAN; 3]);
+        assert_eq!(
+            Series::Line(&empty, LineStyle::default()).last_value_at_or_before(2),
+            None
+        );
+    }
+
+    #[test]
+    fn margin_changes_keep_a_manual_data_window() {
+        let map = SeriesMap::new(PriceScaleMode::Normal, 1.0);
+        let o = PriceScaleOptions::default()
+            .margins(0.1, 0.1)
+            .auto_scale(false);
+        let mut st = ScaleState::snapped((0.0, 100.0), map, &o);
+        // inner band [10, 90]; a 30% top margin keeps it, below the margin
+        st.update(None, map, &o.margins(0.3, 0.1), false, 1.0, 0.0);
+        let (lo, hi) = st.y;
+        let s = hi - lo;
+        assert!((lo + 0.1 * s - 10.0).abs() < 1e-5 && (hi - 0.3 * s - 90.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_frozen_scale_survives_a_time_reset() {
+        let map = SeriesMap::new(PriceScaleMode::Normal, 1.0);
+        let mut state = ChartState::default();
+        let key = (1, crate::PriceScaleId::Right);
+        let mut st = ScaleState::snapped((0.0, 1.0), map, &PriceScaleOptions::default());
+        st.frozen = true;
+        state.scales.insert(key, st);
+        state.show_last(1000, 100);
+        assert!(state.scales.contains_key(&key));
+        state.scales.get_mut(&key).unwrap().frozen = false;
+        state.show_last(1000, 100);
+        assert!(!state.scales.contains_key(&key), "an autoscaled one refits");
     }
 
     #[test]
@@ -2088,5 +3335,446 @@ mod tests {
             s.x
         };
         assert!((run(60.0) - run(240.0)).abs() < 1e-6);
+    }
+}
+
+/// The widget driven headless through egui with synthetic pointer input.
+#[cfg(test)]
+mod interaction_tests {
+    use super::{
+        AxisDrag, AxisInteraction, Chart, ChartState, ChartStyle, CrosshairMode, CrosshairOptions,
+        Hit, PriceScaleId, PriceScaleMode, PriceScaleOptions, SeriesOptions,
+    };
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+    use luxel_finance::{
+        LastValue, LineSeries, LineStyle, OhlcSeries, PriceLineSource, random_walk,
+    };
+
+    /// A 1000x600 chart: the main pane is x 0..930, y 0..578; the right
+    /// price axis x 930..1000; the time axis y 578..600.
+    struct Rig {
+        ctx: egui::Context,
+        state: ChartState,
+        series: OhlcSeries,
+        t: f64,
+        opts: PriceScaleOptions,
+        axis: AxisInteraction,
+        /// A line in pane 1 (the main pane then ends above it).
+        pane_line: Option<LineSeries>,
+        /// A line on the main pane's right scale, with its options.
+        line: Option<(LineSeries, SeriesOptions<'static>)>,
+        crosshair: CrosshairOptions,
+        main_last_value: Option<LastValue>,
+        hovered: Option<Hit>,
+    }
+
+    impl Rig {
+        fn new(opts: PriceScaleOptions) -> Self {
+            let mut r = Rig {
+                ctx: egui::Context::default(),
+                state: ChartState::default(),
+                series: OhlcSeries::new(random_walk(2000, 7)),
+                t: 0.0,
+                opts,
+                axis: AxisInteraction::ALL,
+                pane_line: None,
+                line: None,
+                crosshair: CrosshairOptions::default(),
+                main_last_value: None,
+                hovered: None,
+            };
+            r.frame(vec![]);
+            r.frame(vec![]);
+            r
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.t += 1.0 / 60.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(self.t),
+                events,
+                ..Default::default()
+            };
+            let (series, state, opts) = (&self.series, &mut self.state, self.opts);
+            let (axis, pane_line) = (self.axis, self.pane_line.as_ref());
+            let (line, crosshair, main_lv) =
+                (self.line.as_ref(), self.crosshair, self.main_last_value);
+            let mut hovered = None;
+            let _ = self.ctx.run_ui(input, |ui| {
+                let style = ChartStyle {
+                    y_smooth_secs: 0.0,
+                    ..ChartStyle::dark()
+                };
+                let mut chart = Chart::new("t", series)
+                    .style(style)
+                    .price_scale(0, PriceScaleId::Right, opts)
+                    .axis_drag_scale(axis)
+                    .axis_double_click_reset(axis)
+                    .crosshair(crosshair);
+                if let Some(lv) = main_lv {
+                    chart = chart.last_value_options(lv);
+                }
+                if let Some((l, o)) = line {
+                    chart = chart.line(l, LineStyle::default()).series_options(*o);
+                }
+                if let Some(l) = pane_line {
+                    chart = chart.pane(1).line(l, LineStyle::default());
+                }
+                hovered = chart.show(ui, state).hovered;
+            });
+            self.hovered = hovered;
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.press(pos, pressed, PointerButton::Primary);
+        }
+
+        fn press(&mut self, pos: Pos2, pressed: bool, button: PointerButton) {
+            self.frame(vec![Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+
+        /// Press at `from`, move to `to` in a few steps, release.
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.drag_with(from, to, PointerButton::Primary);
+        }
+
+        fn drag_with(&mut self, from: Pos2, to: Pos2, button: PointerButton) {
+            self.frame(vec![Event::PointerMoved(from)]);
+            self.press(from, true, button);
+            for k in 1..=4 {
+                let p = from + (to - from) * (k as f32 / 4.0);
+                self.frame(vec![Event::PointerMoved(p)]);
+            }
+            self.press(to, false, button);
+            self.frame(vec![]);
+        }
+
+        fn wheel(&mut self, at: Pos2, dy: f32) {
+            self.frame(vec![Event::PointerMoved(at)]);
+            self.frame(vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }]);
+            for _ in 0..30 {
+                self.frame(vec![]);
+            }
+        }
+
+        fn double_click(&mut self, at: Pos2) {
+            self.frame(vec![Event::PointerMoved(at)]);
+            for _ in 0..2 {
+                self.button(at, true);
+                self.button(at, false);
+            }
+            self.frame(vec![]);
+        }
+
+        fn y(&self) -> (f64, f64) {
+            self.state.cam.y
+        }
+    }
+
+    #[test]
+    fn dragging_the_price_axis_scales_and_double_click_resets() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let fitted = r.y();
+        assert!(r.state.auto_scale(0, PriceScaleId::Right));
+        // drag up: zoom in around the middle, autoscale off
+        r.drag(Pos2::new(960.0, 400.0), Pos2::new(960.0, 200.0));
+        let zoomed = r.y();
+        assert!(!r.state.auto_scale(0, PriceScaleId::Right));
+        assert!(
+            zoomed.1 - zoomed.0 < (fitted.1 - fitted.0) * 0.8,
+            "{zoomed:?} vs {fitted:?}"
+        );
+        let mid = |y: (f64, f64)| (y.0 + y.1) * 0.5;
+        assert!((mid(zoomed) - mid(fitted)).abs() < (fitted.1 - fitted.0) * 1e-6);
+        // panning time keeps the manual range
+        r.drag(Pos2::new(500.0, 300.0), Pos2::new(700.0, 300.0));
+        assert!(!r.state.auto_scale(0, PriceScaleId::Right));
+        // double-click the axis: autoscale on, fitted again
+        r.double_click(Pos2::new(960.0, 300.0));
+        assert!(r.state.auto_scale(0, PriceScaleId::Right));
+        let refit = r.y();
+        assert!(
+            (refit.1 - refit.0) > (zoomed.1 - zoomed.0) * 1.2,
+            "{refit:?}"
+        );
+    }
+
+    #[test]
+    fn the_pane_pans_vertically_only_when_manual() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let before = r.y();
+        // autoscaled: a vertical drag only pans time, y stays fitted
+        let x0 = r.state.cam.x;
+        r.drag(Pos2::new(400.0, 200.0), Pos2::new(400.0, 400.0));
+        assert_eq!(r.y(), before);
+        assert_eq!(r.state.cam.x, x0);
+        // manual: dragging down 100 points moves the range up by 100/578 of it
+        r.state.set_auto_scale(0, PriceScaleId::Right, false);
+        r.frame(vec![]);
+        let y0 = r.y();
+        r.drag(Pos2::new(400.0, 200.0), Pos2::new(400.0, 300.0));
+        let y1 = r.y();
+        let expect = (y0.1 - y0.0) * 100.0 / 578.0;
+        assert!(
+            ((y1.0 - y0.0) - expect).abs() < expect * 1e-3,
+            "{y0:?} -> {y1:?}"
+        );
+        assert!(((y1.1 - y1.0) - (y0.1 - y0.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dragging_the_time_axis_zooms_keeping_the_right_edge() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let x0 = r.state.cam.x;
+        // dragging right (600 -> 330 points from the right edge) narrows
+        // the bars: more of them fit, keeping the right edge
+        r.drag(Pos2::new(330.0, 590.0), Pos2::new(600.0, 590.0));
+        let x1 = r.state.cam.x;
+        assert!((x1.1 - x0.1).abs() < 1e-9, "right edge kept");
+        let w = (x0.1 - x0.0) * (930.0 - 330.0) / (930.0 - 600.0);
+        assert!(((x1.1 - x1.0) - w).abs() < 1e-6, "{x0:?} -> {x1:?}");
+        // double-click: back to the default zoom at the latest bars
+        r.double_click(Pos2::new(400.0, 590.0));
+        assert!(r.state.cam.x.1 > 2000.0 && (r.state.cam.x.0 - 1700.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_wheel_zooms_over_the_price_axis_too() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let w0 = r.state.cam.width();
+        r.frame(vec![Event::PointerMoved(Pos2::new(960.0, 300.0))]);
+        r.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 200.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+        for _ in 0..30 {
+            r.frame(vec![]);
+        }
+        assert!(
+            r.state.cam.width() < w0 * 0.9,
+            "{} vs {w0}",
+            r.state.cam.width()
+        );
+    }
+
+    #[test]
+    fn an_inverted_scale_puts_high_prices_low() {
+        let mut r = Rig::new(PriceScaleOptions::default().invert_scale(true));
+        r.frame(vec![]);
+        let (lo, hi) = r.y();
+        let (ylo, yhi) = (
+            r.state.price_to_y(lo).unwrap(),
+            r.state.price_to_y(hi).unwrap(),
+        );
+        assert!(yhi > ylo, "high price below the low one: {ylo} {yhi}");
+        let back = r.state.y_to_price(ylo).unwrap();
+        assert!((back - lo).abs() < (hi - lo) * 1e-6);
+        // dragging the axis of an inverted scale still zooms in when dragged up
+        let span = hi - lo;
+        r.drag(Pos2::new(960.0, 400.0), Pos2::new(960.0, 200.0));
+        assert!(r.y().1 - r.y().0 < span * 0.8);
+    }
+
+    #[test]
+    fn autoscale_turned_on_survives_a_time_reset() {
+        // option off; turned on by the user; a double-click on the pane
+        // (show_last) must not bring the option's "off" back
+        let mut r = Rig::new(PriceScaleOptions::default().auto_scale(false));
+        assert!(!r.state.auto_scale(0, PriceScaleId::Right));
+        r.state.set_auto_scale(0, PriceScaleId::Right, true);
+        r.frame(vec![]);
+        r.double_click(Pos2::new(400.0, 300.0));
+        r.frame(vec![]);
+        assert!(r.state.auto_scale(0, PriceScaleId::Right));
+    }
+
+    #[test]
+    fn a_scale_reused_later_starts_fitted() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let closes: Vec<f64> = r.series.bars().iter().map(|b| b.close * 10.0).collect();
+        r.pane_line = Some(LineSeries::new(&closes));
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.state.set_auto_scale(1, PriceScaleId::Right, false);
+        r.frame(vec![]);
+        assert!(!r.state.auto_scale(1, PriceScaleId::Right));
+        // pane removed and added back: fitted (autoscale) again
+        let line = r.pane_line.take();
+        r.frame(vec![]);
+        r.pane_line = line;
+        r.frame(vec![]);
+        assert!(r.state.auto_scale(1, PriceScaleId::Right));
+    }
+
+    #[test]
+    fn the_wheel_over_the_time_axis_zooms_around_the_pointer() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let at = 100.0;
+        let before = r.state.x_to_logical(at).unwrap();
+        r.wheel(Pos2::new(at, 590.0), 200.0);
+        let after = r.state.x_to_logical(at).unwrap();
+        assert!((after - before).abs() < 0.05, "{before} -> {after}");
+        assert!(r.state.cam.width() < 300.0);
+    }
+
+    #[test]
+    fn a_lost_release_does_not_block_the_wheel() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        r.state.axis_drag = Some(AxisDrag::Time {
+            start: 0.0,
+            width: 1.0,
+        });
+        let w0 = r.state.cam.width();
+        r.wheel(Pos2::new(400.0, 300.0), 200.0);
+        assert!(r.state.axis_drag.is_none());
+        assert!(r.state.cam.width() < w0 * 0.9);
+    }
+
+    #[test]
+    fn disabled_axes_ignore_drags_and_double_clicks() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        r.axis = AxisInteraction::NONE;
+        r.frame(vec![]);
+        let (x0, y0) = (r.state.cam.x, r.y());
+        r.drag(Pos2::new(960.0, 400.0), Pos2::new(800.0, 200.0));
+        r.drag(Pos2::new(300.0, 590.0), Pos2::new(600.0, 590.0));
+        r.double_click(Pos2::new(960.0, 300.0));
+        assert_eq!((r.state.cam.x, r.y()), (x0, y0));
+        assert!(r.state.auto_scale(0, PriceScaleId::Right));
+    }
+
+    #[test]
+    fn only_the_primary_button_scales_an_axis() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let y0 = r.y();
+        r.drag_with(
+            Pos2::new(960.0, 400.0),
+            Pos2::new(960.0, 200.0),
+            PointerButton::Secondary,
+        );
+        assert_eq!(r.y(), y0);
+        assert!(r.state.auto_scale(0, PriceScaleId::Right));
+    }
+
+    #[test]
+    fn percentage_scales_start_autoscaled() {
+        let opts = PriceScaleOptions::default()
+            .mode(PriceScaleMode::Percentage)
+            .auto_scale(false);
+        let r = Rig::new(opts);
+        assert!(r.state.auto_scale(0, PriceScaleId::Right));
+    }
+
+    #[test]
+    fn hidden_series_keep_out_of_the_fit() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let fitted = r.y();
+        // a line far above the candles on the same scale
+        let high: Vec<f64> = r.series.bars().iter().map(|b| b.close * 3.0).collect();
+        let hidden = SeriesOptions::default().visible(false);
+        r.line = Some((LineSeries::new(&high), hidden));
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert_eq!(r.y(), fitted, "hidden: no change");
+        r.line.as_mut().unwrap().1 = SeriesOptions::default();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.y().1 > fitted.1 * 2.0, "shown: fitted in");
+    }
+
+    #[test]
+    fn the_magnet_snaps_the_crosshair_to_the_close() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        r.crosshair = CrosshairOptions::lightweight().mode(CrosshairMode::Magnet);
+        r.frame(vec![Event::PointerMoved(Pos2::new(500.0, 50.0))]);
+        r.frame(vec![]);
+        let h = r.hovered.expect("hovering the pane");
+        let close = h.bar.close;
+        assert!((h.crosshair_price.unwrap() - close).abs() < close * 1e-6);
+        assert!(
+            (h.price.unwrap() - close).abs() > close * 1e-4,
+            "pointer elsewhere"
+        );
+        // plain crosshair: the line follows the pointer
+        r.crosshair = CrosshairOptions::default();
+        r.frame(vec![]);
+        let h = r.hovered.unwrap();
+        assert_eq!(h.crosshair_price, h.price);
+    }
+
+    #[test]
+    fn a_last_visible_price_line_reuploads_alone() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        r.main_last_value = Some(LastValue::default().source(PriceLineSource::LastVisible));
+        r.frame(vec![]);
+        // scroll back so the last bar in view changes while panning
+        r.state.set_visible_logical_range(1000.0, 1300.0);
+        r.frame(vec![]);
+        let (stamp, live) = (r.state.stamp, r.state.live[0].3);
+        // a pan within one bar: nothing new to upload
+        r.drag(Pos2::new(500.0, 300.0), Pos2::new(500.5, 300.0));
+        assert_eq!((r.state.stamp, r.state.live[0].3), (stamp, live));
+        // a pan across bars: only the live line gets a new stamp
+        r.drag(Pos2::new(500.0, 300.0), Pos2::new(530.0, 300.0));
+        assert_eq!(r.state.stamp, stamp, "cached layers untouched");
+        assert_ne!(r.state.live[0].3, live);
+    }
+
+    #[test]
+    fn magnet_ohlc_snaps_to_the_nearest_of_four() {
+        let mut r = Rig::new(PriceScaleOptions::default());
+        r.crosshair = CrosshairOptions::lightweight().mode(CrosshairMode::MagnetOhlc);
+        // hover just above the bar under x = 500: its high is nearest
+        r.frame(vec![Event::PointerMoved(Pos2::new(500.0, 300.0))]);
+        r.frame(vec![]);
+        let b = r.hovered.unwrap().bar;
+        let y_high = r.state.price_to_y(b.high).unwrap() - 2.0;
+        r.frame(vec![Event::PointerMoved(Pos2::new(500.0, y_high))]);
+        r.frame(vec![]);
+        let h = r.hovered.unwrap();
+        assert_eq!(h.bar, b);
+        assert!((h.crosshair_price.unwrap() - b.high).abs() < b.high * 1e-6);
+    }
+
+    #[test]
+    fn a_runtime_autoscale_is_forgotten_with_its_scale() {
+        // pane 1's right scale: autoscale off by option, turned on at run
+        // time, dropped (nothing in view), then its series removed and
+        // added back: it starts afresh from its options (manual)
+        let mut r = Rig::new(PriceScaleOptions::default());
+        let mut v = vec![f64::NAN; 1500];
+        v.extend(r.series.bars()[1500..].iter().map(|b| b.close));
+        r.pane_line = Some(LineSeries::new(&v));
+        r.frame(vec![]);
+        let key = (1, crate::PriceScaleId::Right);
+        r.state.set_auto_scale(key.0, key.1, false);
+        r.frame(vec![]);
+        r.state.reset_price_scale(key.0, key.1);
+        r.frame(vec![]);
+        assert!(r.state.auto_scale(key.0, key.1));
+        // the opt_auto of a default scale is on: emulate "off by option"
+        r.state.scales.get_mut(&key).unwrap().opt_auto = false;
+        r.state.set_visible_logical_range(100.0, 400.0); // all NaN
+        r.frame(vec![]);
+        assert!(!r.state.scales.contains_key(&key));
+        assert!(r.state.kept_auto.contains(&key));
+        let line = r.pane_line.take();
+        r.frame(vec![]);
+        assert!(r.state.kept_auto.is_empty(), "forgotten with the scale");
+        r.pane_line = line;
+        r.frame(vec![]);
     }
 }

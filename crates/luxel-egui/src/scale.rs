@@ -41,6 +41,16 @@ pub struct PriceScaleOptions {
     pub margins: (f32, f32),
     /// Draw this scale's axis (left/right scales only).
     pub visible: bool,
+    /// Mirror the scale: high prices at the bottom (lightweight-charts'
+    /// `invertScale`). `margins.0` stays the margin at the top of the pane.
+    pub invert_scale: bool,
+    /// Fit the scale to the data in view (lightweight-charts'
+    /// `autoScale`). Dragging the price axis turns it off for that scale
+    /// (see [`crate::ChartState::auto_scale`]) and double-clicking the axis
+    /// turns it back on; a change of this option applies when it changes.
+    /// Overlay scales always autoscale, and percentage / indexed scales
+    /// turn it back on when switched to (as in lightweight-charts).
+    pub auto_scale: bool,
 }
 
 /// Default top and bottom margin: 8% of the data range on each side.
@@ -52,6 +62,8 @@ impl Default for PriceScaleOptions {
             mode: PriceScaleMode::Normal,
             margins: (DEFAULT_MARGIN, DEFAULT_MARGIN),
             visible: true,
+            invert_scale: false,
+            auto_scale: true,
         }
     }
 }
@@ -69,6 +81,26 @@ impl PriceScaleOptions {
     pub fn visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
+    }
+    /// High prices at the bottom (lightweight-charts' `invertScale`).
+    pub fn invert_scale(mut self, on: bool) -> Self {
+        self.invert_scale = on;
+        self
+    }
+    /// Fit the data in view automatically (lightweight-charts' `autoScale`).
+    pub fn auto_scale(mut self, on: bool) -> Self {
+        self.auto_scale = on;
+        self
+    }
+
+    /// Margins as (above the high end, below the low end) of the range:
+    /// `margins` are screen-anchored, so an inverted scale swaps them.
+    pub(crate) fn range_margins(&self) -> (f32, f32) {
+        if self.invert_scale {
+            (self.margins.1, self.margins.0)
+        } else {
+            self.margins
+        }
     }
 }
 
@@ -142,6 +174,44 @@ pub(crate) fn fit_with_margins(lo: f64, hi: f64, margins: (f32, f32)) -> (f64, f
     let span = r / (1.0 - top - bottom);
     let mid_lo = lo - (r - (hi - lo)) * 0.5;
     (mid_lo - bottom * span, mid_lo + r + top * span)
+}
+
+/// The range after dragging the price axis (lightweight-charts'
+/// `PriceScale.scaleTo`): `snap` is the range when the drag started,
+/// `start` / `cur` the pointer's distance from the bottom of a pane `h`
+/// points high when it started and now. Dragging up shrinks the range
+/// (zooms in), down grows it, by at most 10x per drag; the fixed point is
+/// the centre of the area inside the margins (`margins` as
+/// [`PriceScaleOptions::range_margins`]). In scale units, so a log scale
+/// scales multiplicatively in price.
+pub(crate) fn drag_scale(
+    snap: (f64, f64),
+    margins: (f32, f32),
+    h: f32,
+    start: f32,
+    cur: f32,
+) -> (f64, f64) {
+    let (top, bottom) = (
+        (margins.0 as f64).clamp(0.0, 0.45),
+        (margins.1 as f64).clamp(0.0, 0.45),
+    );
+    let span = snap.1 - snap.0;
+    let c = snap.0 + span * (bottom + (1.0 - top - bottom) * 0.5);
+    let lever = (h as f64 - 1.0).max(0.0) * 0.2;
+    let k = ((start.max(0.0) as f64 + lever) / (cur.max(0.0) as f64 + lever)).max(0.1);
+    if !k.is_finite() {
+        return snap;
+    }
+    (c + (snap.0 - c) * k, c + (snap.1 - c) * k)
+}
+
+/// The range after dragging the pane's content `dy` points down in a pane
+/// `h` points high (lightweight-charts' `PriceScale.scrollTo`): the data
+/// follows the pointer. `inverted`: the scale is mirrored.
+pub(crate) fn pan_scale(y: (f64, f64), dy: f32, h: f32, inverted: bool) -> (f64, f64) {
+    let d = dy as f64 * (y.1 - y.0) / (h as f64).max(1.0);
+    let d = if inverted { -d } else { d };
+    (y.0 + d, y.1 + d)
 }
 
 /// Axis ticks for a visible range `[y0, y1]` in scale units: their
@@ -318,5 +388,62 @@ mod tests {
             label(PriceScaleMode::Logarithmic, 100f64.ln(), 0, &f),
             "100"
         );
+    }
+
+    #[test]
+    fn inverted_margins_stay_at_the_screen_edges() {
+        let o = PriceScaleOptions::default().margins(0.2, 0.1);
+        assert_eq!(o.range_margins(), (0.2, 0.1));
+        let inv = o.invert_scale(true);
+        assert_eq!(inv.range_margins(), (0.1, 0.2));
+        // the 20% gap at the top of the pane is below the low end now
+        let (lo, hi) = fit_with_margins(0.0, 70.0, inv.range_margins());
+        assert!((lo + 20.0).abs() < 1e-5 && (hi - 80.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dragging_the_axis_scales_about_the_inner_centre() {
+        let h = 401.0;
+        // no margins: centre 150, k = (200 + 80) / (100 + 80)
+        let r = drag_scale((100.0, 200.0), (0.0, 0.0), h, 200.0, 100.0);
+        let k = 280.0 / 180.0;
+        assert!(((r.0 + r.1) * 0.5 - 150.0).abs() < 1e-9);
+        assert!((r.1 - r.0 - 100.0 * k).abs() < 1e-9);
+        // a click (no movement) changes nothing
+        assert_eq!(
+            drag_scale((100.0, 200.0), (0.2, 0.1), h, 50.0, 50.0),
+            (100.0, 200.0)
+        );
+        // asymmetric margins: the value at the middle of the inner area stays put
+        let (top, bottom) = (0.2, 0.1);
+        let fixed = 100.0 + 100.0 * (bottom + (1.0 - top - bottom) * 0.5);
+        let r = drag_scale((100.0, 200.0), (top as f32, bottom as f32), h, 100.0, 300.0);
+        let frac = (fixed - r.0) / (r.1 - r.0);
+        assert!((frac - (bottom + (1.0 - top - bottom) * 0.5)).abs() < 1e-9);
+        // far up: at most 10x per drag; below the pane counts as 0
+        let r = drag_scale((100.0, 200.0), (0.0, 0.0), h, 0.0, 1e9);
+        assert!((r.1 - r.0 - 10.0).abs() < 1e-6);
+        let a = drag_scale((100.0, 200.0), (0.0, 0.0), h, 50.0, -30.0);
+        let b = drag_scale((100.0, 200.0), (0.0, 0.0), h, 50.0, 0.0);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn dragging_a_log_axis_scales_ratios() {
+        let (lo, hi) = (10f64.ln(), 1000f64.ln());
+        let r = drag_scale((lo, hi), (0.0, 0.0), 301.0, 100.0, 200.0);
+        let k = (100.0 + 60.0) / (200.0 + 60.0);
+        // geometric centre 100 kept, the hi/lo ratio becomes 100^k
+        assert!(((r.0 + r.1) * 0.5 - 100f64.ln()).abs() < 1e-9);
+        assert!(((r.1 - r.0).exp() - 100f64.powf(k)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn panning_follows_the_pointer() {
+        let y = (100.0, 200.0);
+        // dragging down by the pane height moves the range up by its span
+        assert_eq!(pan_scale(y, 400.0, 400.0, false), (200.0, 300.0));
+        assert_eq!(pan_scale(y, 400.0, 400.0, true), (0.0, 100.0));
+        assert_eq!(pan_scale(y, 0.0, 400.0, false), y);
     }
 }

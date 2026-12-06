@@ -14,7 +14,8 @@ pub struct GpuTransform {
 pub struct Camera2D {
     /// Visible data range on x: `[x0, x1]`.
     pub x: (f64, f64),
-    /// Visible data range on y: `[y0, y1]` (y0 at the bottom).
+    /// Visible data range on y: `[y0, y1]` (y0 at the bottom; a reversed
+    /// range, see [`Camera2D::invert_y`], puts y0 at the top).
     pub y: (f64, f64),
     /// Plot size in physical pixels.
     pub size_px: (f64, f64),
@@ -23,6 +24,17 @@ pub struct Camera2D {
 impl Camera2D {
     pub fn new(x: (f64, f64), y: (f64, f64), size_px: (f64, f64)) -> Self {
         Self { x, y, size_px }
+    }
+
+    /// Mirror y (lightweight-charts' `invertScale`): `y.0` maps to the top
+    /// and `y.1` to the bottom. It reverses the y range, so `to_px`,
+    /// `from_px` and `gpu_transform` mirror with no other change (and
+    /// `height` / `y_per_px` turn negative).
+    pub fn invert_y(mut self, on: bool) -> Self {
+        if on {
+            self.y = (self.y.1, self.y.0);
+        }
+        self
     }
 
     pub fn width(&self) -> f64 {
@@ -104,6 +116,22 @@ mod tests {
         let before = c.from_px(200.0, 0.0).0;
         c.zoom_x_at(0.5, 200.0);
         assert!((c.from_px(200.0, 0.0).0 - before).abs() < 1e-3);
+    }
+
+    #[test]
+    fn invert_y_mirrors_pixels_and_gpu() {
+        let c = Camera2D::new((0.0, 10.0), (10.0, 20.0), (100.0, 200.0));
+        assert_eq!(c.invert_y(false), c);
+        let i = c.invert_y(true);
+        assert!(
+            (i.to_px(0.0, 10.0).1 - 0.0).abs() < 1e-9,
+            "low price at the top"
+        );
+        assert!((i.to_px(0.0, 20.0).1 - 200.0).abs() < 1e-9);
+        assert!((i.from_px(0.0, 50.0).1 - 12.5).abs() < 1e-9);
+        let t = i.gpu_transform((0.0, 10.0));
+        let clip_y = |dy: f32| dy * t.scale[1] + t.offset[1];
+        assert!((clip_y(0.0) - 1.0).abs() < 1e-6 && (clip_y(10.0) + 1.0).abs() < 1e-6);
     }
 
     #[test]

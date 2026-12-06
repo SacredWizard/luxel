@@ -135,9 +135,15 @@ pub fn markers<'a>(
         let si = m.index >> k;
         let Some(b) = level.get(si) else { continue };
         let r = marker_radius(m.shape, m.size);
+        // above / below are on screen: an inverted scale draws the low on top
+        let (top, bottom) = if ctx.inverted {
+            (b.low, b.high)
+        } else {
+            (b.high, b.low)
+        };
         let (price, side) = match m.position {
-            MarkerPosition::AboveBar => (b.high, 1i8),
-            MarkerPosition::BelowBar => (b.low, -1),
+            MarkerPosition::AboveBar => (top, 1i8),
+            MarkerPosition::BelowBar => (bottom, -1),
             MarkerPosition::InBar => ((b.open + b.close) * 0.5, 0),
             MarkerPosition::AtPrice(v) => (v, 0),
         };
@@ -216,6 +222,87 @@ impl PriceLine {
     }
 }
 
+/// Which bar a series' last-value price line follows (lightweight-charts'
+/// `PriceLineSource`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum PriceLineSource {
+    /// The latest bar of the series, wherever the view is.
+    #[default]
+    LastBar,
+    /// The last bar in view (at or left of the right edge).
+    LastVisible,
+}
+
+/// A series' last-value label on its price axis and price line across the
+/// pane (lightweight-charts' `lastValueVisible`, `priceLineVisible`,
+/// `priceLineSource`, `priceLineWidth`, `priceLineColor` and
+/// `priceLineStyle`). The label shows the last value in view, like
+/// lightweight-charts; `source` picks the bar the line follows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LastValue {
+    /// Show the value in a coloured box on the price axis.
+    pub label: bool,
+    /// Draw a horizontal line at the value.
+    pub line: bool,
+    pub source: PriceLineSource,
+    pub width_px: f32,
+    /// Line and label colour; `None` uses the series' colour at that bar
+    /// (up/down colour for candles and bars).
+    pub color: Option<Rgba>,
+    pub dash: LineDash,
+}
+
+impl Default for LastValue {
+    /// lightweight-charts' defaults: label and dashed 1 px line, following
+    /// the latest bar.
+    fn default() -> Self {
+        Self {
+            label: true,
+            line: true,
+            source: PriceLineSource::LastBar,
+            width_px: 1.0,
+            color: None,
+            dash: LineDash::Dashed,
+        }
+    }
+}
+
+impl LastValue {
+    /// Neither label nor line.
+    pub const HIDDEN: Self = Self {
+        label: false,
+        line: false,
+        source: PriceLineSource::LastBar,
+        width_px: 1.0,
+        color: None,
+        dash: LineDash::Dashed,
+    };
+    pub fn label(mut self, on: bool) -> Self {
+        self.label = on;
+        self
+    }
+    pub fn line(mut self, on: bool) -> Self {
+        self.line = on;
+        self
+    }
+    pub fn source(mut self, source: PriceLineSource) -> Self {
+        self.source = source;
+        self
+    }
+    pub fn width(mut self, px: f32) -> Self {
+        self.width_px = px;
+        self
+    }
+    pub fn color(mut self, color: Rgba) -> Self {
+        self.color = Some(color);
+        self
+    }
+    pub fn dash(mut self, dash: LineDash) -> Self {
+        self.dash = dash;
+        self
+    }
+}
+
 /// Lower price lines across the window.
 pub fn price_lines(lines: &[PriceLine], ctx: &Lod, out: &mut Vec<Segment>) {
     for l in lines {
@@ -234,6 +321,47 @@ pub fn price_lines(lines: &[PriceLine], ctx: &Lod, out: &mut Vec<Segment>) {
 mod tests {
     use super::*;
     use crate::random_walk;
+
+    #[test]
+    fn inverted_markers_anchor_on_the_bar_end_drawn_on_top() {
+        let s = OhlcSeries::new(random_walk(20, 3));
+        let ms = Markers::new(vec![
+            Marker::new(
+                5,
+                MarkerPosition::AboveBar,
+                Shape::ArrowDown,
+                Rgba::rgb(9, 9, 9),
+            ),
+            Marker::new(
+                5,
+                MarkerPosition::BelowBar,
+                Shape::ArrowUp,
+                Rgba::rgb(9, 9, 9),
+            ),
+        ]);
+        let b = s.bars()[5];
+        let lower = |inverted: bool| {
+            let mut c = Lod::new(0, (0, 20), (0.0, 0.0));
+            c.inverted = inverted;
+            let mut pts = Vec::new();
+            markers(&s, &ms, &c, &mut pts, &mut Vec::new());
+            pts
+        };
+        let plain = lower(false);
+        let inv = lower(true);
+        let y = |p: f64| p as f32;
+        // stacking order within a slot follows the marker order
+        let above = |pts: &[Point]| pts.iter().find(|p| p.offset_px > 0.0).unwrap().pos[1];
+        let below = |pts: &[Point]| pts.iter().find(|p| p.offset_px < 0.0).unwrap().pos[1];
+        assert_eq!(above(&plain), y(b.high));
+        assert_eq!(below(&plain), y(b.low));
+        assert_eq!(
+            above(&inv),
+            y(b.low),
+            "above the bar = above its low when inverted"
+        );
+        assert_eq!(below(&inv), y(b.high));
+    }
 
     #[test]
     fn markers_sorted_windowed_and_stacked() {
